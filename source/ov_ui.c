@@ -16,24 +16,24 @@ const char * const OV_FOLDER_PRESETS[] = {
 const int OV_FOLDER_PRESET_COUNT = 6;
 
 // Palette — Sleek Switch 2 Dark Glass
-static const uint32_t COL_BG_TOP       = 0xFF190F0Bu; // #0B0F19
-static const uint32_t COL_BG_BOT       = 0xFF22140Du; // #0D1422
-static const uint32_t COL_CARD         = 0xFF2D1B14u; // #141B2D
-static const uint32_t COL_CARD_DARK    = 0xFF221610u; // #101622
-static const uint32_t COL_CARD_BORDER  = 0xFF3B291Eu; // #1E293B
-static const uint32_t COL_ROW_SEL      = 0xFF452B16u; // #162B45
+static const uint32_t __attribute__((unused)) COL_BG_TOP       = 0xFF192217u; // #0B0F19
+static const uint32_t __attribute__((unused)) COL_BG_BOT       = 0xFF202C1Eu; // #0D1422
+static const uint32_t COL_CARD         = 0xFF202C1Eu; // #141B2D
+static const uint32_t COL_CARD_DARK    = 0xFF192217u; // #101622
+static const uint32_t COL_CARD_BORDER  = 0xFF3F523Du; // #1E293B
+static const uint32_t COL_ROW_SEL      = 0xFF2E402Eu; // #162B45
 static const uint32_t COL_ROW_HOVER_BD = 0x99F8BD38u; // #38BDF8 @ 60%
 
-static const uint32_t COL_CYAN         = 0xFFF8BD38u; // #38BDF8
-static const uint32_t COL_BLUE         = 0xFFF6823Bu; // #3B82F6
-static const uint32_t COL_EMERALD      = 0xFF81B910u; // #10B981
-static const uint32_t COL_AMBER        = 0xFF0B9EF5u; // #F59E0B
-static const uint32_t COL_ROSE         = 0xFF5E3FF4u; // #F43F5E
-static const uint32_t COL_PURPLE       = 0xFFFA8BA7u; // #A78BFA
+static const uint32_t COL_CYAN         = 0xFF9BA86Fu; // #38BDF8
+static const uint32_t COL_BLUE         = 0xFF76A885u; // #3B82F6
+static const uint32_t COL_EMERALD      = 0xFF83C27Au; // #10B981
+static const uint32_t COL_AMBER        = 0xFF5AB4D9u; // #F59E0B
+static const uint32_t COL_ROSE         = 0xFF6B6BD9u; // #F43F5E
+static const uint32_t COL_PURPLE       = 0xFF7AB5C8u; // #A78BFA
 
-static const uint32_t COL_TEXT_PRI     = 0xFFF9F5F1u; // #F1F5F9
-static const uint32_t COL_TEXT_SEC     = 0xFFB8A394u; // #94A3B8
-static const uint32_t COL_TEXT_MUTED   = 0xFF8B7464u; // #64748B
+static const uint32_t COL_TEXT_PRI     = 0xFFE8F3F1u; // #F1F5F9
+static const uint32_t COL_TEXT_SEC     = 0xFFB0C6B7u; // #94A3B8
+static const uint32_t COL_TEXT_MUTED   = 0xFF7A917Eu; // #64748B
 
 void ov_format_bytes(uint64_t bytes, char *out, size_t out_sz) {
     const double KB = 1024.0;
@@ -78,10 +78,10 @@ static void draw_pill(OvCanvas *c, int x, int y, int h, uint32_t bg, uint32_t bo
 }
 
 static int draw_btn_hint(OvCanvas *c, int x, int y, const char *btn, const char *label, bool enabled) {
-    uint32_t bg     = enabled ? ov_rgb(30, 41, 59) : ov_rgb(20, 27, 41);
-    uint32_t border = enabled ? ov_rgb(71, 85, 105) : ov_rgb(36, 46, 66);
-    uint32_t btxt   = enabled ? COL_TEXT_PRI : ov_rgb(71, 85, 105);
-    uint32_t ltxt   = enabled ? COL_TEXT_SEC : ov_rgb(65, 78, 98);
+    uint32_t bg     = enabled ? ov_rgb(0x26, 0x37, 0x28) : ov_rgb(0x17, 0x22, 0x19);
+    uint32_t border = enabled ? ov_rgb(0x54, 0x6A, 0x4D) : ov_rgb(0x3D, 0x52, 0x3F);
+    uint32_t btxt   = enabled ? COL_TEXT_PRI : ov_rgb(0x54, 0x6A, 0x4D);
+    uint32_t ltxt   = enabled ? COL_TEXT_SEC : ov_rgb(0x5E, 0x73, 0x60);
 
     int bw = ov_text_width(OV_FONT_BOLD, 13.0f, btn) + 14;
     if (bw < 24) bw = 24;
@@ -97,13 +97,13 @@ static int draw_btn_hint(OvCanvas *c, int x, int y, const char *btn, const char 
 static void draw_capacity_card(OvCanvas *c, int x, int y, int w, int h,
                                const char *title, const char *subtitle,
                                bool is_user, bool active, const StorageInfo *info) {
-    uint32_t bg = active ? ov_rgb(22, 32, 54) : COL_CARD;
-    uint32_t bd = active ? ov_rgba(56, 189, 248, 175) : COL_CARD_BORDER;
+    uint32_t bg = active ? ov_rgb(0x2C, 0x40, 0x2E) : COL_CARD;
+    uint32_t bd = active ? ov_rgba(0xC8, 0xB5, 0x7A, 190) : COL_CARD_BORDER;
     ov_fill_rrect(c, x, y, w, h, 14.0f, bg);
     ov_stroke_rrect(c, x, y, w, h, 14.0f, active ? 1.6f : 1.0f, bd);
 
     // Icon badge
-    uint32_t ic_bg = is_user ? ov_rgba(56, 189, 248, 28) : ov_rgba(167, 139, 250, 28);
+    uint32_t ic_bg = is_user ? ov_rgba(0x6F, 0xA8, 0x9B, 40) : ov_rgba(0xC8, 0xB5, 0x7A, 36);
     uint32_t ic_col = is_user ? COL_CYAN : COL_PURPLE;
     ov_fill_rrect(c, x + 16, y + 15, 36, 36, 10.0f, ic_bg);
     if (is_user) ov_icon_chip(c, x + 23, y + 22, 22, ic_col);
@@ -116,7 +116,7 @@ static void draw_capacity_card(OvCanvas *c, int x, int y, int w, int h,
         char err[64];
         snprintf(err, sizeof(err), "Mount failed: 0x%08X", info->mount_error);
         ov_draw_text_right(c, OV_FONT_BOLD, 14.0f, x + w - 18, y + 22, COL_ROSE, err);
-        ov_fill_rrect(c, x + 16, y + h - 18, w - 32, 8, 4.0f, ov_rgba(244, 63, 94, 40));
+        ov_fill_rrect(c, x + 16, y + h - 18, w - 32, 8, 4.0f, ov_rgba(0xD9, 0x6B, 0x6B, 40));
         return;
     }
 
@@ -140,13 +140,13 @@ static void draw_capacity_card(OvCanvas *c, int x, int y, int w, int h,
     int bar_y = y + h - 19;
     int bar_w = w - 32;
     int bar_h = 8;
-    ov_fill_rrect(c, bar_x, bar_y, bar_w, bar_h, 4.0f, ov_rgb(11, 15, 25));
+    ov_fill_rrect(c, bar_x, bar_y, bar_w, bar_h, 4.0f, ov_rgb(0x12, 0x1C, 0x15));
 
     int fill_w = (int)(bar_w * ratio);
     if (fill_w < 8 && ratio > 0.001) fill_w = 8;
     if (fill_w > 0) {
         uint32_t c_left  = ratio > 0.92 ? COL_ROSE : (ratio > 0.80 ? COL_AMBER : (is_user ? COL_CYAN : COL_PURPLE));
-        uint32_t c_right = ratio > 0.92 ? ov_rgb(251, 113, 133) : (ratio > 0.80 ? ov_rgb(251, 191, 36) : COL_BLUE);
+        uint32_t c_right = ratio > 0.92 ? ov_rgb(0xD9, 0x6B, 0x6B) : (ratio > 0.80 ? ov_rgb(0xD9, 0xB4, 0x5A) : COL_BLUE);
         ov_fill_rrect_hgrad(c, bar_x, bar_y, fill_w, bar_h, 4.0f, c_left, c_right);
     }
 }
@@ -169,10 +169,10 @@ static void draw_header(OvCanvas *c, const AppState *st) {
     // Tab 0: USER (NAND)
     bool u_act = (st->active_tab == TAB_USER);
     if (u_act) {
-        ov_fill_rrect(c, seg_x + 4, seg_y + 4, tab_w, seg_h - 8, 9.0f, ov_rgba(56, 189, 248, 38));
-        ov_stroke_rrect(c, seg_x + 4, seg_y + 4, tab_w, seg_h - 8, 9.0f, 1.2f, ov_rgba(56, 189, 248, 170));
+        ov_fill_rrect(c, seg_x + 4, seg_y + 4, tab_w, seg_h - 8, 9.0f, ov_rgba(0x6E, 0x8F, 0x63, 60));
+        ov_stroke_rrect(c, seg_x + 4, seg_y + 4, tab_w, seg_h - 8, 9.0f, 1.2f, ov_rgba(0xC8, 0xB5, 0x7A, 180));
     }
-    ov_fill_rrect(c, seg_x + 14, seg_y + 11, 22, 18, 5.0f, ov_rgb(30, 41, 59));
+    ov_fill_rrect(c, seg_x + 14, seg_y + 11, 22, 18, 5.0f, ov_rgb(0x26, 0x37, 0x28));
     ov_draw_text_center(c, OV_FONT_BOLD, 12.0f, seg_x + 25, seg_y + 13, u_act ? COL_CYAN : COL_TEXT_MUTED, "L");
     ov_draw_text(c, OV_FONT_BOLD, 14.5f, seg_x + 44, seg_y + 12, u_act ? COL_TEXT_PRI : COL_TEXT_SEC, "USER (NAND)");
 
@@ -180,10 +180,10 @@ static void draw_header(OvCanvas *c, const AppState *st) {
     bool s_act = (st->active_tab == TAB_SD);
     int tx2 = seg_x + 4 + tab_w;
     if (s_act) {
-        ov_fill_rrect(c, tx2, seg_y + 4, tab_w, seg_h - 8, 9.0f, ov_rgba(167, 139, 250, 38));
-        ov_stroke_rrect(c, tx2, seg_y + 4, tab_w, seg_h - 8, 9.0f, 1.2f, ov_rgba(167, 139, 250, 170));
+        ov_fill_rrect(c, tx2, seg_y + 4, tab_w, seg_h - 8, 9.0f, ov_rgba(0xC8, 0xB5, 0x7A, 46));
+        ov_stroke_rrect(c, tx2, seg_y + 4, tab_w, seg_h - 8, 9.0f, 1.2f, ov_rgba(0xC8, 0xB5, 0x7A, 170));
     }
-    ov_fill_rrect(c, tx2 + 16, seg_y + 11, 22, 18, 5.0f, ov_rgb(30, 41, 59));
+    ov_fill_rrect(c, tx2 + 16, seg_y + 11, 22, 18, 5.0f, ov_rgb(0x26, 0x37, 0x28));
     ov_draw_text_center(c, OV_FONT_BOLD, 12.0f, tx2 + 27, seg_y + 13, s_act ? COL_PURPLE : COL_TEXT_MUTED, "R");
     ov_draw_text(c, OV_FONT_BOLD, 14.5f, tx2 + 46, seg_y + 12, s_act ? COL_TEXT_PRI : COL_TEXT_SEC, "SD CARD");
 
@@ -193,16 +193,16 @@ static void draw_header(OvCanvas *c, const AppState *st) {
         if (ov_is_user_safe_zone_dir(cur)) {
             const char *lbl = "SAFE ZONE  •  WRITABLE";
             int pw = ov_text_width(OV_FONT_BOLD, 13.0f, lbl) + 22;
-            draw_pill(c, 1252 - pw, 21, 30, ov_rgba(16, 185, 129, 32), ov_rgba(16, 185, 129, 170), COL_EMERALD, lbl, false);
+            draw_pill(c, 1252 - pw, 21, 30, ov_rgba(0x7A, 0xC2, 0x83, 36), ov_rgba(0x7A, 0xC2, 0x83, 170), COL_EMERALD, lbl, false);
         } else {
             const char *lbl = "READ-ONLY  •  NAND PROTECTED";
             int pw = ov_text_width(OV_FONT_BOLD, 13.0f, lbl) + 16 + 22;
-            draw_pill(c, 1252 - pw, 21, 30, ov_rgba(245, 158, 11, 30), ov_rgba(245, 158, 11, 170), COL_AMBER, lbl, true);
+            draw_pill(c, 1252 - pw, 21, 30, ov_rgba(0xD9, 0xB4, 0x5A, 34), ov_rgba(0xD9, 0xB4, 0x5A, 170), COL_AMBER, lbl, true);
         }
     } else {
         const char *lbl = "SD CARD  •  WRITABLE";
         int pw = ov_text_width(OV_FONT_BOLD, 13.0f, lbl) + 22;
-        draw_pill(c, 1252 - pw, 21, 30, ov_rgba(56, 189, 248, 30), ov_rgba(56, 189, 248, 170), COL_CYAN, lbl, false);
+        draw_pill(c, 1252 - pw, 21, 30, ov_rgba(0x6F, 0xA8, 0x9B, 36), ov_rgba(0xC8, 0xB5, 0x7A, 180), COL_CYAN, lbl, false);
     }
 }
 
@@ -294,18 +294,18 @@ static void draw_file_browser(OvCanvas *c, const AppState *st) {
         }
 
         // Name
-        uint32_t name_col = sel ? COL_TEXT_PRI : (e->is_protected ? ov_rgb(203, 213, 225) : COL_TEXT_PRI);
+        uint32_t name_col = sel ? COL_TEXT_PRI : (e->is_protected ? ov_rgb(0xB7, 0xC6, 0xB0) : COL_TEXT_PRI);
         ov_draw_text_ellipsis(c, e->is_dir ? OV_FONT_BOLD : OV_FONT_REGULAR, 15.5f,
                               rx + 48, ry + 11, 760, name_col, e->name);
 
         // Status / Type pill
         int sx = card_x + 860;
         if (e->is_safe_zone_root) {
-            draw_pill(c, sx, ry + 8, 24, ov_rgba(16, 185, 129, 34), ov_rgba(16, 185, 129, 160), COL_EMERALD, "SAFE ZONE", false);
+            draw_pill(c, sx, ry + 8, 24, ov_rgba(0x7A, 0xC2, 0x83, 36), ov_rgba(0x7A, 0xC2, 0x83, 160), COL_EMERALD, "SAFE ZONE", false);
         } else if (e->is_protected) {
-            draw_pill(c, sx, ry + 8, 24, ov_rgba(245, 158, 11, 24), ov_rgba(245, 158, 11, 130), COL_AMBER, "READ-ONLY", true);
+            draw_pill(c, sx, ry + 8, 24, ov_rgba(0xD9, 0xB4, 0x5A, 28), ov_rgba(0xD9, 0xB4, 0x5A, 140), COL_AMBER, "READ-ONLY", true);
         } else if (e->is_dir) {
-            draw_pill(c, sx, ry + 8, 24, ov_rgba(56, 189, 248, 20), ov_rgba(56, 189, 248, 90), COL_CYAN, "FOLDER", false);
+            draw_pill(c, sx, ry + 8, 24, ov_rgba(0x6F, 0xA8, 0x9B, 28), ov_rgba(0x6F, 0xA8, 0x9B, 110), COL_CYAN, "FOLDER", false);
         } else {
             ov_draw_text(c, OV_FONT_REGULAR, 13.5f, sx + 4, ry + 12, COL_TEXT_MUTED, "FILE");
         }
@@ -326,7 +326,7 @@ static void draw_file_browser(OvCanvas *c, const AppState *st) {
         int sb_x = card_x + card_w - 14;
         int sb_y = row_y0;
         int sb_h = OV_VISIBLE_ROWS * (row_h + row_gap) - row_gap;
-        ov_fill_rrect(c, sb_x, sb_y, 5, sb_h, 2.5f, ov_rgb(15, 23, 42));
+        ov_fill_rrect(c, sb_x, sb_y, 5, sb_h, 2.5f, ov_rgb(0x14, 0x1E, 0x16));
         float thumb_ratio = (float)OV_VISIBLE_ROWS / (float)st->entry_count;
         int thumb_h = (int)(sb_h * thumb_ratio);
         if (thumb_h < 28) thumb_h = 28;
@@ -337,7 +337,7 @@ static void draw_file_browser(OvCanvas *c, const AppState *st) {
 }
 
 static void draw_footer(OvCanvas *c, const AppState *st) {
-    ov_fill_rect(c, 0, 662, OV_SCREEN_W, 58, ov_rgba(9, 13, 22, 235));
+    ov_fill_rect(c, 0, 662, OV_SCREEN_W, 58, ov_rgba(0x12, 0x1C, 0x15, 235));
     ov_fill_rect(c, 0, 662, OV_SCREEN_W, 1, COL_CARD_BORDER);
 
     const char *cur = st->cur_path[st->active_tab];
@@ -365,18 +365,18 @@ static void draw_footer(OvCanvas *c, const AppState *st) {
 }
 
 static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
-    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(5, 8, 15, 205));
+    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(0x0C, 0x14, 0x0E, 205));
 
     int mw = 800, mh = 474;
     int mx = (OV_SCREEN_W - mw) / 2;
     int my = (OV_SCREEN_H - mh) / 2;
 
     ov_draw_glow(c, mx + mw * 0.5f, my + 80.0f, 360.0f, 150.0f, COL_CYAN, 0.14f);
-    ov_fill_rrect(c, mx, my, mw, mh, 18.0f, ov_rgb(17, 24, 39));
-    ov_stroke_rrect(c, mx, my, mw, mh, 18.0f, 1.5f, ov_rgba(56, 189, 248, 185));
+    ov_fill_rrect(c, mx, my, mw, mh, 18.0f, ov_rgb(0x1E, 0x2C, 0x20));
+    ov_stroke_rrect(c, mx, my, mw, mh, 18.0f, 1.5f, ov_rgba(0xC8, 0xB5, 0x7A, 185));
 
     // Top icon + title
-    ov_fill_rrect(c, mx + 28, my + 24, 48, 48, 12.0f, ov_rgba(56, 189, 248, 30));
+    ov_fill_rrect(c, mx + 28, my + 24, 48, 48, 12.0f, ov_rgba(0x6F, 0xA8, 0x9B, 36));
     ov_icon_usb(c, mx + 38, my + 34, 28, COL_CYAN);
     ov_draw_text(c, OV_FONT_BOLD, 22.0f, mx + 90, my + 25, COL_TEXT_PRI, "MTP Server (OpenMTP Ready)");
     ov_draw_text(c, OV_FONT_REGULAR, 13.5f, mx + 90, my + 52, COL_TEXT_SEC,
@@ -385,22 +385,22 @@ static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
     // Sandboxed pill
     const char *tgt = "NAND SANDBOXED";
     int tw = ov_text_width(OV_FONT_BOLD, 13.0f, tgt) + 16 + 22;
-    draw_pill(c, mx + mw - 28 - tw, my + 32, 30, ov_rgba(16, 185, 129, 30), ov_rgba(16, 185, 129, 165), COL_EMERALD, tgt, true);
+    draw_pill(c, mx + mw - 28 - tw, my + 32, 30, ov_rgba(0x7A, 0xC2, 0x83, 34), ov_rgba(0x7A, 0xC2, 0x83, 165), COL_EMERALD, tgt, true);
 
     ov_fill_rect(c, mx + 28, my + 86, mw - 56, 1, COL_CARD_BORDER);
 
     // Exposed storages row (two compact chips)
     int sw = (mw - 56 - 12) / 2;
     int sy = my + 98;
-    ov_fill_rrect(c, mx + 28, sy, sw, 38, 9.0f, ov_rgba(16, 185, 129, 20));
-    ov_stroke_rrect(c, mx + 28, sy, sw, 38, 9.0f, 1.0f, ov_rgba(16, 185, 129, 110));
+    ov_fill_rrect(c, mx + 28, sy, sw, 38, 9.0f, ov_rgba(0x7A, 0xC2, 0x83, 24));
+    ov_stroke_rrect(c, mx + 28, sy, sw, 38, 9.0f, 1.0f, ov_rgba(0x7A, 0xC2, 0x83, 120));
     ov_icon_chip(c, mx + 40, sy + 10, 18, COL_EMERALD);
     ov_draw_text(c, OV_FONT_BOLD, 13.0f, mx + 66, sy + 11, COL_TEXT_PRI,
                  st->mtp.user_exposed ? "1: Project Spider (NAND)  →  user:/project_spider/" : "1: Project Spider (NAND)  —  Not Mounted");
 
     int sx2 = mx + 28 + sw + 12;
-    ov_fill_rrect(c, sx2, sy, sw, 38, 9.0f, ov_rgba(167, 139, 250, 20));
-    ov_stroke_rrect(c, sx2, sy, sw, 38, 9.0f, 1.0f, ov_rgba(167, 139, 250, 110));
+    ov_fill_rrect(c, sx2, sy, sw, 38, 9.0f, ov_rgba(0xC8, 0xB5, 0x7A, 24));
+    ov_stroke_rrect(c, sx2, sy, sw, 38, 9.0f, 1.0f, ov_rgba(0xC8, 0xB5, 0x7A, 120));
     ov_icon_sd(c, sx2 + 12, sy + 10, 18, COL_PURPLE);
     ov_draw_text(c, OV_FONT_BOLD, 13.0f, sx2 + 38, sy + 11, COL_TEXT_PRI,
                  st->mtp.sd_exposed ? "2: SD Card  →  sdmc:/" : "2: SD Card  —  Not Mounted");
@@ -419,7 +419,7 @@ static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
     const char *op = st->mtp.op_label[0] ? st->mtp.op_label : "WAITING";
     int opw = ov_text_width(OV_FONT_BOLD, 12.0f, op) + 20;
     uint32_t op_col = st->mtp.transferring ? COL_CYAN : (st->mtp.session_open ? COL_EMERALD : COL_TEXT_SEC);
-    ov_fill_rrect(c, mx + mw - 40 - opw, my + 158, opw, 24, 12.0f, ov_rgba(30, 41, 59, 255));
+    ov_fill_rrect(c, mx + mw - 40 - opw, my + 158, opw, 24, 12.0f, ov_rgba(0x26, 0x37, 0x28, 255));
     ov_draw_text_center(c, OV_FONT_BOLD, 12.0f, mx + mw - 40 - opw / 2, my + 163, op_col, op);
 
     // Current file + active storage + progress bar
@@ -446,7 +446,7 @@ static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
     ov_draw_text_right(c, OV_FONT_BOLD, 16.0f, mx + mw - 28, my + 227, COL_CYAN, pct_s);
 
     int bx = mx + 28, by = my + 258, bw = mw - 56, bh = 14;
-    ov_fill_rrect(c, bx, by, bw, bh, 7.0f, ov_rgb(11, 15, 25));
+    ov_fill_rrect(c, bx, by, bw, bh, 7.0f, ov_rgb(0x12, 0x1C, 0x15));
     int fw = (int)(bw * pct);
     if (fw > 0) {
         if (fw < 14) fw = 14;
@@ -480,7 +480,7 @@ static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
     }
 
     // Mac OpenMTP tip
-    ov_fill_rrect(c, mx + 28, my + 380, mw - 56, 36, 8.0f, ov_rgba(56, 189, 248, 16));
+    ov_fill_rrect(c, mx + 28, my + 380, mw - 56, 36, 8.0f, ov_rgba(0x6E, 0x8F, 0x63, 28));
     ov_draw_text(c, OV_FONT_REGULAR, 13.0f, mx + 42, my + 390, COL_TEXT_SEC,
                  "macOS tip: Open OpenMTP  →  select '1: Project Spider (NAND)'  →  drag & drop up to 200+ GB");
 
@@ -491,12 +491,12 @@ static void draw_mtp_modal(OvCanvas *c, const AppState *st) {
 }
 
 static void draw_progress_modal(OvCanvas *c, const AppState *st) {
-    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(5, 8, 15, 200));
+    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(0x0C, 0x14, 0x0E, 200));
     int mw = 680, mh = 270;
     int mx = (OV_SCREEN_W - mw) / 2;
     int my = (OV_SCREEN_H - mh) / 2;
 
-    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(17, 24, 39));
+    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(0x1E, 0x2C, 0x20));
     ov_stroke_rrect(c, mx, my, mw, mh, 16.0f, 1.4f, COL_CYAN);
 
     ov_draw_text(c, OV_FONT_BOLD, 20.0f, mx + 28, my + 24, COL_TEXT_PRI,
@@ -510,7 +510,7 @@ static void draw_progress_modal(OvCanvas *c, const AppState *st) {
     if (pct > 1.0) pct = 1.0;
 
     int bx = mx + 28, by = my + 104, bw = mw - 56, bh = 14;
-    ov_fill_rrect(c, bx, by, bw, bh, 7.0f, ov_rgb(11, 15, 25));
+    ov_fill_rrect(c, bx, by, bw, bh, 7.0f, ov_rgb(0x12, 0x1C, 0x15));
     int fw = (int)(bw * pct);
     if (fw > 0) {
         if (fw < 14) fw = 14;
@@ -532,12 +532,12 @@ static void draw_progress_modal(OvCanvas *c, const AppState *st) {
 }
 
 static void draw_delete_modal(OvCanvas *c, const AppState *st) {
-    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(5, 8, 15, 200));
+    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(0x0C, 0x14, 0x0E, 200));
     int mw = 580, mh = 230;
     int mx = (OV_SCREEN_W - mw) / 2;
     int my = (OV_SCREEN_H - mh) / 2;
 
-    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(17, 24, 39));
+    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(0x1E, 0x2C, 0x20));
     ov_stroke_rrect(c, mx, my, mw, mh, 16.0f, 1.5f, COL_ROSE);
 
     ov_draw_text(c, OV_FONT_BOLD, 20.0f, mx + 28, my + 24, COL_ROSE,
@@ -555,12 +555,12 @@ static void draw_delete_modal(OvCanvas *c, const AppState *st) {
 }
 
 static void draw_new_folder_modal(OvCanvas *c, const AppState *st) {
-    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(5, 8, 15, 200));
+    ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(0x0C, 0x14, 0x0E, 200));
     int mw = 520, mh = 376;
     int mx = (OV_SCREEN_W - mw) / 2;
     int my = (OV_SCREEN_H - mh) / 2;
 
-    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(17, 24, 39));
+    ov_fill_rrect(c, mx, my, mw, mh, 16.0f, ov_rgb(0x1E, 0x2C, 0x20));
     ov_stroke_rrect(c, mx, my, mw, mh, 16.0f, 1.5f, COL_EMERALD);
 
     ov_draw_text(c, OV_FONT_BOLD, 20.0f, mx + 28, my + 22, COL_TEXT_PRI, "Create New Folder");
@@ -594,7 +594,7 @@ void ov_ui_render(uint32_t *fb_pixels, int stride_px, const AppState *st) {
     OvCanvas *c = &canvas;
 
     // 1. Deep slate gradient backdrop + subtle ambient cyan glow
-    ov_fill_vgrad(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, COL_BG_TOP, COL_BG_BOT);
+    ov_draw_damask_bg(c);
     ov_draw_glow(c, 220.0f, 40.0f, 460.0f, 180.0f, COL_CYAN, 0.08f);
     ov_draw_glow(c, 1080.0f, 60.0f, 380.0f, 160.0f, COL_EMERALD, 0.05f);
 
@@ -627,7 +627,7 @@ void ov_ui_render(uint32_t *fb_pixels, int stride_px, const AppState *st) {
         if (tw > 860) tw = 860;
         int tx = (OV_SCREEN_W - tw) / 2;
         int ty = 18;
-        ov_fill_rrect(c, tx, ty, tw, 38, 19.0f, ov_rgb(17, 24, 39));
+        ov_fill_rrect(c, tx, ty, tw, 38, 19.0f, ov_rgb(0x1E, 0x2C, 0x20));
         ov_stroke_rrect(c, tx, ty, tw, 38, 19.0f, 1.5f, st->toast.accent_color);
         ov_draw_text_center(c, OV_FONT_BOLD, 14.5f, OV_SCREEN_W / 2, ty + 10, COL_TEXT_PRI, st->toast.text);
     }

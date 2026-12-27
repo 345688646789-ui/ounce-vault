@@ -2,6 +2,11 @@
 #include "ov_apps.h"
 #include "ov_fwd.h"
 #include "ov_nup.h"
+#include "ov_blacklist.h"
+#include "ov_saves.h"
+#include "ov_cover.h"
+#include "ov_kaihen.h"
+#include "ov_modinst.h"
 #include "ov_types.h"
 
 typedef enum {
@@ -9,7 +14,9 @@ typedef enum {
     V2_TAB_NUP,
     V2_TAB_LAUNCHER,
     V2_TAB_FORWARDERS,
+    V2_TAB_KAIHEN,
     V2_TAB_FILES,
+    V2_TAB_LOG,
     V2_TAB_COUNT,
 } V2Tab;
 
@@ -21,7 +28,16 @@ typedef enum {
     V2_MODAL_CONFIRM_NUP_INSTALL,
     V2_MODAL_POST_NUP_INSTALL,
     V2_MODAL_CONFIRM_HOME_REMOVE,
+    V2_MODAL_BLACKLIST,
+    V2_MODAL_CONFIRM_FWD_INSTALL,
+    V2_MODAL_SAVES,
+    V2_MODAL_COVER,
+    V2_MODAL_CONFIRM_KAIHEN_CRIT,
     V2_MODAL_INFO,
+    V2_MODAL_MOD_CONFIRM,
+    V2_MODAL_MOD_PICK,
+    V2_MODAL_MOD_POST,
+    V2_MODAL_CONFIRM_MOD_UNINSTALL,
 } V2Modal;
 
 typedef struct {
@@ -35,6 +51,9 @@ typedef struct {
     int  fwd_sel, fwd_scroll;
     int  nup_sel, nup_scroll;
     int  home_sel, home_scroll;
+    int  inc_sel, inc_scroll;
+    int  log_scroll;
+    int  pending_remove_home_idx;
 
     bool usb_running;
     bool usb_failed;
@@ -49,23 +68,52 @@ typedef struct {
     int      prog_pct;
     double   prog_speed;
     bool     prog_cancel;
+    bool     prog_cancellable;
 
-    // Pending .nup install target (works from both NAND .nup tab and Files tab)
-    char     pending_nup_path[512];
-    char     pending_nup_name[128];
-    uint64_t pending_nup_tid;
-    uint64_t pending_nup_size;
-    uint64_t pending_nup_need;
-    bool     post_nup_need_restart;
-    char     post_nup_msg[400];
+    // Pending game dump install target + cached Preflight results (computed once on selection)
+    char         pending_nup_path[512];
+    char         pending_nup_name[128];
+    uint64_t     pending_nup_tid;
+    uint64_t     pending_nup_size;
+    uint64_t     pending_nup_need;
+    OvDumpFormat pending_nup_fmt;
+    int          pending_nup_addons;
+    bool         pending_nup_keys_missing;
+    OvPreflight  pending_pf;
+    bool         post_nup_need_restart;
+    char         post_nup_msg[400];
 
     char info_title[96];
     char info_lines[8][180];
     int  info_count;
     bool info_bad;
 
-    char fwd_last[256];
-    bool fwd_last_ok;
+    char         fwd_last[256];
+    bool         fwd_last_ok;
+    OvFwdApp     pending_fwd_app;
+    OvFwdOptions pending_fwd_opts;
+    uint64_t     pending_fwd_salt;
+
+    OvBlacklistStatus bl_status;
+    OvSaveState       saves;
+    OvCoverState      cover;
+    OvKaihenState     kaihen;
+    int               pending_kh_plugin_idx;
+
+    bool              pending_auto_delete;
+    bool              pending_is_queue;
+    int               pending_queue_count;
+    uint64_t          pending_queue_need;
+    uint64_t          pending_queue_size;
+
+    OvModInstallState modinst;
+    int               mod_pick_sel, mod_pick_scroll;
+    char              mod_target_tid[20];
+    char              mod_target_name[128];
+    bool              mod_pick_then_confirm;
+    OvStagedMod       mod_last_installed;
+    bool              mod_last_source_exists;
+    char              mod_result_msg[300];
 
     ToastState toast;
     uint32_t   frame_counter;

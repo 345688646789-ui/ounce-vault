@@ -50,3 +50,19 @@ void ov_icon_lock(OvCanvas *c, int x, int y, int size, uint32_t color);
 void ov_icon_usb(OvCanvas *c, int x, int y, int size, uint32_t color);
 void ov_icon_chip(OvCanvas *c, int x, int y, int size, uint32_t color);
 void ov_icon_sd(OvCanvas *c, int x, int y, int size, uint32_t color);
+
+// Image blitting (RGBA8888, rounded-corner antialiased clip + bilinear scale)
+void ov_blit_rgba_rrect(OvCanvas *c, int dx, int dy, int dw, int dh, float r, const uint32_t *src, int sw, int sh);
+
+// Heritage damask wallpaper, decoded and pre-darkened once, then tiled.
+void ov_draw_damask_bg(OvCanvas *c);
+
+// UI themes (0 = Forest Damask default, 1 = Crimson Velvet, 2 = Midnight Obsidian, 3 = Cyber Neon,
+// 4 = Sakura Rose, 5 = Kitty Peach, 6 = Lavender Kitty). Kitty themes use the ov_bg_kitty.h wallpaper tile.
+// Colours authored in the Forest palette are remapped to the active theme by the draw primitives.
+int  ov_theme_count(void);
+int  ov_theme_get(void);
+const char *ov_theme_name(int idx);
+void ov_theme_set(int idx);
+void ov_theme_load(void);   // reads sdmc:/switch/ouncevault/theme.cfg, defaults to theme 0
+bool ov_theme_save(void);   // writes sdmc:/switch/ouncevault/theme.cfg

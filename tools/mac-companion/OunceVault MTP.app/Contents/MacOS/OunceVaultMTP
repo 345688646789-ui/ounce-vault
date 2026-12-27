@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+# Contents/MacOS/OunceVaultMTP -> parent folder containing Start OunceVault MTP.command
+APP_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+CMD="$APP_DIR/Start OunceVault MTP.command"
+
+if [ -x "$CMD" ]; then
+  exec /usr/bin/open -a Terminal "$CMD"
+else
+  /usr/bin/osascript -e 'display alert "OunceVault MTP" message "Не найден файл Start OunceVault MTP.command рядом с приложением."'
+  exit 1
+fi

@@ -157,4 +157,6 @@ int home_control_invalidate(uint64_t app);
 typedef struct { uint64_t app; uint32_t version, required; } VersionEntry;
 int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count);
 int home_version_list_write(const VersionEntry *e, uint32_t count);
+int home_version_list_entry(uint64_t app, VersionEntry *out);
+void home_diag_update_lock(uint64_t app, uint32_t installed_ver);
 const char *home_last_error(void);

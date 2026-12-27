@@ -7,6 +7,7 @@
 typedef pthread_mutex_t Mutex;
 typedef pthread_cond_t CondVar;
 #endif
+#include <stdio.h>
 #include "nup.h"
 
 #ifdef __cplusplus
@@ -20,11 +21,21 @@ extern "C" {
 #define NUP_STREAM_HISTORY_SIZE (8u * 1024 * 1024)
 #endif
 #define NUP_STREAM_TOC_MAX (64u * 1024 * 1024)
+/* A forward skip larger than this is not copied wholesale (it would be a seek
+   over game data). Code/control ranges inside such a skip are still saved. */
+#define NUP_STREAM_SPILL_SKIP_MAX (1ull * 1024 * 1024 * 1024)
+/* Hard cap on the temporary spill file. */
+#define NUP_STREAM_SPILL_MAX (1ull * 1024 * 1024 * 1024)
+#define NUP_STREAM_PREFIX_MAX (256ull * 1024 * 1024)
 
 typedef struct {
     uint64_t off, size, filled;
     uint8_t *data;
 } NupStreamSpan;
+
+typedef struct {
+    uint64_t off, len, tmp_off;
+} NupStreamSpillRange;
 
 typedef struct NupStream {
     Mutex mutex;
@@ -42,8 +53,15 @@ typedef struct NupStream {
     size_t ring_head, ring_used;
     NupStreamSpan *spans;
     size_t span_count, spans_ready;
-    bool prepared, eof, failed;
+    bool prepared, eof, failed, consumer_done;
     char error[200];
+    FILE *spill;
+    char spill_path[160];
+    NupStreamSpillRange *spill_ranges;
+    size_t spill_count, spill_cap;
+    uint64_t spill_bytes;
+    bool spill_disabled;
+    bool seen_skip;
 } NupStream;
 
 void nup_stream_init(NupStream *s, const char *name, uint64_t size);
@@ -56,6 +74,9 @@ void nup_stream_fail(NupStream *s, const char *reason);
 bool nup_stream_is_ready(const NupStream *s);
 uint64_t nup_stream_received(const NupStream *s);
 const char *nup_stream_error(const NupStream *s);
+void nup_stream_drain(NupStream *s);
+uint64_t nup_stream_size(NupStream *s);
+void nup_stream_cleanup_stale(void);
 
 #ifdef __cplusplus
 }

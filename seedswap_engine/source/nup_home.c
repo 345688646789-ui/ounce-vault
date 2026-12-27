@@ -32,7 +32,7 @@ static void work_dir(const ConvertPlan *plan, char *out, size_t n) {
 }
 
 bool nup_home_can(const ConvertPlan *plan) {
-    if (plan->count != 1 || plan->addons || !nup_is_name(plan->base_path)) return false;
+    if (plan->count != 1 || !nup_is_name(plan->base_path)) return false;
     const ConvertProgram *c = &plan->programs[0];
     if (c->library >= 0 || !c->romfs_size || !c->code_image_size) return false;
     char dir[SS_PATH_MAX + 32];

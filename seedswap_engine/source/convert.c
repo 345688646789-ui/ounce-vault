@@ -226,6 +226,7 @@ bool convert_plan(const Library *L, const char *base_path, const char *update_pa
         if (have) {
             if (!plan->display_version[0]) snprintf(plan->display_version, sizeof(plan->display_version), "%s", ctl.display_version);
             snprintf(c->name, sizeof(c->name), "%s", ctl.name);
+            snprintf(c->publisher, sizeof(c->publisher), "%s", ctl.publisher);
             pkg_control_free(&ctl);
         }
         name_fallback(c->name, sizeof(c->name), c->program_id, c->index ? "" : base_path);
@@ -254,6 +255,7 @@ bool convert_plan(const Library *L, const char *base_path, const char *update_pa
         int64_t code = c->with_update ? (int64_t)plan->update_version : (int64_t)plan->base_version;
         c->relation = c->library >= 0 ? lib_version_relation(&L->games[c->library], code) : VER_UNKNOWN;
     }
+    for (int k = 0; pkg_meta(d.base, META_AOC, k); k++) plan->addons++;
     plan->sd_free = vfs_free_space(VFS_SD);
     dumps_close(&d);
     return true;
@@ -289,17 +291,15 @@ bool convert_plan_stream(const Library *L, NupStream *stream, ConvertPlan *plan,
         nup_close(n);
         return false;
     }
-    for (int i = 0; i < nup_addon_count(n); i++) {
-        uint64_t addon_size = 0;
-        if (!nup_romfs_size(n, nup_addon(n, i), &addon_size, err, errn)) {
-            nup_close(n);
-            return false;
-        }
-        c->romfs_size = ((c->romfs_size + 15) & ~15ull) + addon_size;
-    }
+    plan->addons = nup_addon_count(n);
     c->library = library_index(L, c->program_id);
     c->relation = c->library >= 0 ? lib_version_relation(&L->games[c->library], (int64_t)t->version) : VER_UNKNOWN;
     plan->sd_free = vfs_free_space(VFS_SD);
+    {
+        char perr[160] = "";
+        if (!nup_stream_prepare(stream, n, perr, sizeof(perr)))
+            app_log("MTP stream: code/control ranges were not indexed (%s)", perr[0] ? perr : "unknown");
+    }
     nup_close(n);
     return true;
 }
@@ -879,13 +879,18 @@ static bool convert_run_impl(Library *L, const ConvertPlan *plan, int program, b
         d.stream = stream;
         d.nup = nup_open(nup_stream_read, stream, stream->size, err, errn);
         if (!d.nup) return false;
+        {
+            char perr[160] = "";
+            if (!nup_stream_prepare(stream, d.nup, perr, sizeof(perr)))
+                app_log("MTP stream: code/control ranges were not indexed (%s)", perr[0] ? perr : "unknown");
+        }
     } else if (!dumps_open(plan->base_path, plan->update_path, keys_path, &d, err, errn)) return false;
     PkgProgram progs[CONVERT_MAX_PROGRAMS];
     int np = d.nup ? 0 : pkg_programs(d.base, d.update, progs, CONVERT_MAX_PROGRAMS), pi = d.nup ? 0 : -1;
     for (int i = 0; i < np; i++)
         if (progs[i].index == c->index) pi = i;
     const NupTitle *nt = d.nup ? nup_newest(d.nup) : NULL;
-    bool direct_romfs = direct_home && tee_write && d.nup && nup_addon_count(d.nup) == 0;
+    bool direct_romfs = direct_home && tee_write && d.nup;
     char id[24], gdir[160], folder[160], path[300], part_romfs[300], part_exefs[300];
     snprintf(id, sizeof(id), "%016llx", (unsigned long long)c->program_id);
     snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, id);
@@ -931,12 +936,7 @@ static bool convert_run_impl(Library *L, const ConvertPlan *plan, int program, b
             goto done;
         }
         phase(cb, 0.02f, 0.80f);
-        if (nup_addon_count(d.nup) > 0) {
-            if (!stream_dlc_prepare(d.nup, nt, c->program_id, &stream_dlc, err, errn)) goto done;
-            if (!stream_combined_romfs(d.nup, nt, &stream_dlc, part_romfs, scaled, &rr, err, errn)) goto done;
-            app_log("convert %s: streamed romfs.bin base %llu bytes plus %d bundled add-on(s) in one input pass", id,
-                    (unsigned long long)rr.size, stream_dlc.count);
-        } else if (direct_romfs) {
+        if (direct_romfs) {
             uint64_t t0 = plat_ms();
             DirectCopyProgress cp = {scaled};
             bool wrote = nup_romfs_write(d.nup, nt, tee_write, tee_user, 0, rr.sha256, direct_copy_progress, &cp,
@@ -950,6 +950,11 @@ static bool convert_run_impl(Library *L, const ConvertPlan *plan, int program, b
             rr.from_base = nt->update ? 0 : rr.size;
             app_log("convert %s: streamed the %llu-byte RomFS image straight into HOME; no library copy written", id,
                     (unsigned long long)rr.size);
+        } else if (nup_addon_count(d.nup) > 0) {
+            if (!stream_dlc_prepare(d.nup, nt, c->program_id, &stream_dlc, err, errn)) goto done;
+            if (!stream_combined_romfs(d.nup, nt, &stream_dlc, part_romfs, scaled, &rr, err, errn)) goto done;
+            app_log("convert %s: streamed romfs.bin base %llu bytes plus %d bundled add-on(s) in one input pass", id,
+                    (unsigned long long)rr.size, stream_dlc.count);
         } else {
             bool wrote = tee_write ? nup_romfs_extra(d.nup, nt, part_romfs, tee_write, tee_user, scaled, &rr, err, errn)
                                    : nup_romfs(d.nup, nt, part_romfs, scaled, &rr, err, errn);
@@ -1361,7 +1366,7 @@ static bool convert_run_impl(Library *L, const ConvertPlan *plan, int program, b
             }
         } else snprintf(res->compat, sizeof(res->compat), "not applied: %s", e2);
     } else snprintf(res->compat, sizeof(res->compat), "not applied, the patcher file isn't on the SD card");
-    if (d.nup && nup_addon_count(d.nup) > 0) {
+    if (!direct_romfs && d.nup && nup_addon_count(d.nup) > 0) {
         DlcResult dr;
         char de[400];
         const char *one = plan->base_path;

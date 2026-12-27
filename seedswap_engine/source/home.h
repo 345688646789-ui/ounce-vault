@@ -51,6 +51,7 @@ bool home_check(const char *base_path, const char *update_path, const char *keys
 bool home_install(const char *base_path, const char *update_path, const char *keys_path, const HomeTarget *t,
                   const uint8_t *icon, size_t icon_n, ProgressFn cb, HomeInstall *out, char *err, size_t errn);
 int home_set_icon(uint64_t app, const char *keys_path, const uint8_t *icon, size_t icon_n, char *err, size_t errn);
+bool home_has_kept_icon(uint64_t app);
 typedef struct {
     int64_t bytes;
     int left_out;
@@ -69,6 +70,8 @@ bool home_move(uint64_t app, HomeWhere to, ProgressFn cb, HomeInstall *out, char
 bool home_move_full(uint64_t app, HomeWhere to, const char *exefs, const char *romfs, const char *keys_path,
                     bool force, ProgressFn cb, HomeInstall *out, char *err, size_t errn);
 bool home_repair_record(uint64_t app, char *err, size_t errn);
+bool home_update_add(uint64_t app, const char *update_path, const char *keys_path, ProgressFn cb, HomeInstall *out, char *err, size_t errn);
+bool home_title_on_home(uint64_t app, bool *files_sd);
 bool home_hide_update(uint64_t app, uint32_t version, char *err, size_t errn);
 int home_show_updates(char *err, size_t errn);
 bool home_updates_hidden(void);

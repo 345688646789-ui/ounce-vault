@@ -1,0 +1,1121 @@
+#!/usr/bin/env python3
+"""
+OunceVault MTP — Direct USB Bulk MTP Engine for macOS -> Nintendo Switch 2.
+
+Matches OunceVault's libhaze MTP responder protocol byte-for-byte:
+  - VID: 0x057E (Nintendo), PID: 0x201D (OunceVault / Haze)
+  - Interface: Class 0x06 (Still Imaging), SubClass 0x01, Protocol 0x01, String "MTP"
+  - Storages: 0xFFFFFFFE ("1: Project Spider (NAND)"), 0xFFFFFFFD ("2: SD Card")
+  - USB Bulk buffer: 4 MiB (haze::UsbBulkPacketBufferSize)
+  - >4 GiB uploads: SendObjectPropList (0x9808) with 64-bit size + SendObject (0x100D)
+    Data container length = 0xFFFFFFFF sentinel, continuous 4 MiB Bulk OUT stream with
+    12-byte header prepended to the first chunk (never a separate short packet), and
+    ZLP termination whenever (12 + file_size) % wMaxPacketSize == 0.
+"""
+
+from __future__ import annotations
+
+import ctypes.util
+import dataclasses
+import os
+import platform
+import struct
+import subprocess
+import threading
+import time
+from typing import BinaryIO, Callable, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Protocol Constants (exact match to third_party/libhaze/include/haze/ptp.hpp)
+# ---------------------------------------------------------------------------
+OUNCEVAULT_VID = 0x057E
+OUNCEVAULT_PID = 0x201D
+
+USB_CLASS_IMAGE = 0x06
+USB_SUBCLASS_PTP = 0x01
+USB_PROTOCOL_PTP = 0x01
+
+CONTAINER_COMMAND = 0x0001
+CONTAINER_DATA = 0x0002
+CONTAINER_RESPONSE = 0x0003
+CONTAINER_EVENT = 0x0004
+BULK_HEADER_LEN = 12
+
+# PTP / MTP Operation Codes supported by OunceVault (libhaze)
+OP_GET_DEVICE_INFO = 0x1001
+OP_OPEN_SESSION = 0x1002
+OP_CLOSE_SESSION = 0x1003
+OP_GET_STORAGE_IDS = 0x1004
+OP_GET_STORAGE_INFO = 0x1005
+OP_GET_OBJECT_HANDLES = 0x1007
+OP_GET_OBJECT_INFO = 0x1008
+OP_GET_OBJECT = 0x1009
+OP_DELETE_OBJECT = 0x100B
+OP_SEND_OBJECT_INFO = 0x100C
+OP_SEND_OBJECT = 0x100D
+OP_MTP_GET_OBJECT_PROPS_SUPPORTED = 0x9801
+OP_MTP_GET_OBJECT_PROP_DESC = 0x9802
+OP_MTP_GET_OBJECT_PROP_VALUE = 0x9803
+OP_MTP_SET_OBJECT_PROP_VALUE = 0x9804
+OP_MTP_GET_OBJ_PROP_LIST = 0x9805
+OP_MTP_SEND_OBJECT_PROP_LIST = 0x9808
+
+# Response Codes
+RESP_OK = 0x2001
+RESP_GENERAL_ERROR = 0x2002
+RESP_SESSION_NOT_OPEN = 0x2003
+RESP_INVALID_TRANSACTION_ID = 0x2004
+RESP_OPERATION_NOT_SUPPORTED = 0x2005
+RESP_PARAMETER_NOT_SUPPORTED = 0x2006
+RESP_INVALID_STORAGE_ID = 0x2008
+RESP_INVALID_OBJECT_HANDLE = 0x2009
+RESP_STORE_FULL = 0x200C
+RESP_SESSION_ALREADY_OPEN = 0x201E
+RESP_MTP_OBJECT_PROP_NOT_SUPPORTED = 0xA80A
+RESP_MTP_INVALID_OBJECT_PROP_VALUE = 0xA802
+
+# Formats / Associations / Properties / Data Types
+FMT_UNDEFINED = 0x3000
+FMT_ASSOCIATION = 0x3001
+ASSOC_UNDEFINED = 0x0000
+ASSOC_GENERIC_FOLDER = 0x0001
+
+PROP_STORAGE_ID = 0xDC01
+PROP_OBJECT_FORMAT = 0xDC02
+PROP_OBJECT_SIZE = 0xDC04
+PROP_OBJECT_FILE_NAME = 0xDC07
+PROP_PARENT_OBJECT = 0xDC0B
+PROP_PERSISTENT_UID = 0xDC41
+
+DTYPE_U32 = 0x0006
+DTYPE_U64 = 0x0008
+DTYPE_U128 = 0x000A
+DTYPE_STRING = 0xFFFF
+
+ROOT_PARENT = 0xFFFFFFFF
+SIZE_32BIT_SENTINEL = 0xFFFFFFFF
+
+# Matches haze::UsbBulkPacketBufferSize (4 MiB) — multiple of both 512 and 1024
+DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
+DEFAULT_TIMEOUT_MS = 15000
+TRANSFER_TIMEOUT_MS = 60000
+
+
+class MtpError(Exception):
+    """Base MTP error."""
+
+
+class MtpDeviceNotFound(MtpError):
+    """OunceVault USB device is not connected."""
+
+
+class MtpUsbBusyError(MtpError):
+    """USB interface is claimed by another process (e.g. macOS PTPCamera)."""
+
+
+class MtpProtocolError(MtpError):
+    """MTP protocol / response code error."""
+
+    def __init__(self, message: str, response_code: Optional[int] = None):
+        super().__init__(message)
+        self.response_code = response_code
+
+
+class MtpCancelled(MtpError):
+    """Transfer cancelled by user."""
+
+
+@dataclasses.dataclass
+class DeviceInfo:
+    manufacturer: str = ""
+    model: str = ""
+    version: str = ""
+    serial: str = ""
+    operations: List[int] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class StorageInfo:
+    storage_id: int
+    description: str
+    volume_label: str
+    max_capacity: int
+    free_space: int
+    storage_type: int = 0
+    filesystem_type: int = 0
+    access_capability: int = 0
+
+    @property
+    def is_direct_nup_stream(self) -> bool:
+        desc = (self.description or "").lower()
+        vol = (self.volume_label or "").lower()
+        return ("direct nup" in desc) or ("stream" in desc and "nup" in desc) or ("stream" in vol)
+
+
+def is_stream_storage(storage: StorageInfo) -> bool:
+    return bool(storage and storage.is_direct_nup_stream)
+
+
+def find_stream_storage(storages: List[StorageInfo]) -> Optional[StorageInfo]:
+    for st in storages:
+        if is_stream_storage(st):
+            return st
+    return None
+
+
+@dataclasses.dataclass
+class ObjectEntry:
+    handle: int
+    storage_id: int
+    parent_handle: int
+    name: str
+    size: int
+    is_folder: bool
+    object_format: int = FMT_UNDEFINED
+
+
+ProgressCallback = Callable[[int, int, float, float], None]
+
+
+# ---------------------------------------------------------------------------
+# PTP Binary Encoding / Decoding Helpers
+# ---------------------------------------------------------------------------
+def encode_ptp_string(s: str) -> bytes:
+    if not s:
+        return b"\x00"
+    encoded = s.encode("utf-16le")
+    char_count = (len(encoded) // 2) + 1  # includes null terminator
+    if char_count > 255:
+        s = s[:254]
+        encoded = s.encode("utf-16le")
+        char_count = (len(encoded) // 2) + 1
+    return struct.pack("<B", char_count) + encoded + b"\x00\x00"
+
+
+def decode_ptp_string(buf: bytes, offset: int) -> Tuple[str, int]:
+    if offset >= len(buf):
+        return "", offset
+    char_count = buf[offset]
+    offset += 1
+    if char_count == 0:
+        return "", offset
+    byte_len = char_count * 2
+    raw = buf[offset : offset + byte_len]
+    offset += byte_len
+    text = raw.decode("utf-16le", errors="replace")
+    if text.endswith("\x00"):
+        text = text[:-1]
+    return text, offset
+
+
+def decode_u16_array(buf: bytes, offset: int) -> Tuple[List[int], int]:
+    (count,) = struct.unpack_from("<I", buf, offset)
+    offset += 4
+    vals = list(struct.unpack_from(f"<{count}H", buf, offset))
+    offset += count * 2
+    return vals, offset
+
+
+def decode_u32_array(buf: bytes, offset: int) -> Tuple[List[int], int]:
+    (count,) = struct.unpack_from("<I", buf, offset)
+    offset += 4
+    vals = list(struct.unpack_from(f"<{count}I", buf, offset))
+    offset += count * 4
+    return vals, offset
+
+
+def pack_container_header(length: int, ctype: int, code: int, trans_id: int) -> bytes:
+    return struct.pack("<IHHI", length & 0xFFFFFFFF, ctype, code, trans_id)
+
+
+def unpack_container_header(data: bytes) -> Tuple[int, int, int, int]:
+    if len(data) < BULK_HEADER_LEN:
+        raise MtpProtocolError(f"Short MTP container header: {len(data)} bytes")
+    return struct.unpack_from("<IHHI", data, 0)
+
+
+# ---------------------------------------------------------------------------
+# macOS Helpers: libusb discovery & PTPCamera release
+# ---------------------------------------------------------------------------
+def find_libusb_path() -> Optional[str]:
+    candidates = [
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+        "/opt/local/lib/libusb-1.0.dylib",
+        "/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib",
+        "/usr/local/opt/libusb/lib/libusb-1.0.dylib",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    found = ctypes.util.find_library("usb-1.0")
+    if found:
+        return found
+    return None
+
+
+def get_pyusb_backend():
+    import usb.backend.libusb1 as libusb1
+
+    lib_path = find_libusb_path()
+    if lib_path:
+        backend = libusb1.get_backend(find_library=lambda _name: lib_path)
+        if backend is not None:
+            return backend
+    return libusb1.get_backend()
+
+
+def release_macos_ptpcamera() -> Tuple[bool, str]:
+    """Terminate macOS PTPCamera / icdd helper that hogs MTP/PTP devices."""
+    if platform.system() != "Darwin":
+        return False, "Не macOS (PTPCamera не требуется)"
+    killed = []
+    for proc in ("PTPCamera", "mscamerad-xpc"):
+        try:
+            res = subprocess.run(
+                ["killall", "-9", proc],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                killed.append(proc)
+        except Exception:
+            pass
+    if killed:
+        time.sleep(0.35)
+        return True, f"Освобождён USB (завершены: {', '.join(killed)})"
+    return True, "PTPCamera не запущен (USB свободен)"
+
+
+# ---------------------------------------------------------------------------
+# USB Bulk Transport Layer
+# ---------------------------------------------------------------------------
+class BulkTransport:
+    """Abstract Bulk USB transport (implemented by PyUsbBulkTransport & test mocks)."""
+
+    wMaxPacketSize: int = 512
+
+    def write(self, data: bytes, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> int:
+        raise NotImplementedError
+
+    def read(self, size: int, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> bytes:
+        raise NotImplementedError
+
+    def clear_halt(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class PyUsbBulkTransport(BulkTransport):
+    """Direct pyusb + libusb1 Bulk transport for OunceVault."""
+
+    def __init__(self, dev, intf, ep_in, ep_out):
+        self.dev = dev
+        self.intf = intf
+        self.ep_in = ep_in
+        self.ep_out = ep_out
+        self.wMaxPacketSize = int(getattr(ep_out, "wMaxPacketSize", 512) or 512)
+        self.in_max_packet = int(getattr(ep_in, "wMaxPacketSize", 512) or 512)
+        self.closed = False
+
+    def write(self, data: bytes, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> int:
+        if self.closed:
+            raise MtpError("USB transport is closed")
+        # Zero-length packet (ZLP)
+        if len(data) == 0:
+            return int(self.ep_out.write(b"", timeout=timeout_ms))
+        return int(self.ep_out.write(data, timeout=timeout_ms))
+
+    def read(self, size: int, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> bytes:
+        if self.closed:
+            raise MtpError("USB transport is closed")
+        arr = self.ep_in.read(size, timeout=timeout_ms)
+        return bytes(arr)
+
+    def clear_halt(self) -> None:
+        import usb.util
+
+        try:
+            usb.util.clear_halt(self.dev, self.ep_in.bEndpointAddress)
+        except Exception:
+            pass
+        try:
+            usb.util.clear_halt(self.dev, self.ep_out.bEndpointAddress)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        import usb.util
+
+        try:
+            usb.util.release_interface(self.dev, self.intf.bInterfaceNumber)
+        except Exception:
+            pass
+        try:
+            usb.util.dispose_resources(self.dev)
+        except Exception:
+            pass
+
+
+def _find_mtp_interface(dev):
+    import usb.util
+
+    try:
+        cfg = dev.get_active_configuration()
+    except Exception:
+        dev.set_configuration()
+        cfg = dev.get_active_configuration()
+
+    for intf in cfg:
+        is_image_class = (
+            intf.bInterfaceClass == USB_CLASS_IMAGE
+            and intf.bInterfaceSubClass == USB_SUBCLASS_PTP
+            and intf.bInterfaceProtocol == USB_PROTOCOL_PTP
+        )
+        is_mtp_str = False
+        if not is_image_class and getattr(intf, "iInterface", 0):
+            try:
+                s = usb.util.get_string(dev, intf.iInterface)
+                if s and "MTP" in s.upper():
+                    is_mtp_str = True
+            except Exception:
+                pass
+        if is_image_class or is_mtp_str:
+            ep_in = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            ep_out = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            if ep_in is not None and ep_out is not None:
+                return intf, ep_in, ep_out
+    return None, None, None
+
+
+def open_ouncevault_transport(auto_kill_ptp: bool = True) -> PyUsbBulkTransport:
+    """Locate OunceVault USB device and claim its MTP Bulk interface."""
+    try:
+        import usb.core
+        import usb.util
+    except ImportError as exc:
+        raise MtpError(
+            "Библиотека pyusb не установлена. Запустите Start OunceVault MTP.command или pip install pyusb."
+        ) from exc
+
+    backend = get_pyusb_backend()
+    if backend is None:
+        raise MtpError(
+            "Не найден libusb-1.0. Установите его командой: brew install libusb"
+        )
+
+    def _find_device():
+        # Primary: exact OunceVault / libhaze VID:PID (0x057E:0x201D)
+        dev = usb.core.find(idVendor=OUNCEVAULT_VID, idProduct=OUNCEVAULT_PID, backend=backend)
+        if dev is not None:
+            return dev
+        # Fallback: scan for any USB device exposing Class 6 / SubClass 1 / Protocol 1 or "MTP"
+        for cand in usb.core.find(find_all=True, backend=backend) or []:
+            try:
+                intf, ep_in, ep_out = _find_mtp_interface(cand)
+                if intf is not None:
+                    return cand
+            except Exception:
+                continue
+        return None
+
+    dev = _find_device()
+    if dev is None:
+        raise MtpDeviceNotFound(
+            "Switch 2 (OunceVault MTP) не найден. Откройте вкладку USB (OpenMTP) в OunceVault и подключите кабель USB-C."
+        )
+
+    last_err = None
+    for attempt in range(2):
+        try:
+            try:
+                dev.get_active_configuration()
+            except Exception:
+                dev.set_configuration()
+
+            intf, ep_in, ep_out = _find_mtp_interface(dev)
+            if intf is None:
+                raise MtpDeviceNotFound("Найдено USB-устройство, но интерфейс MTP не обнаружен.")
+
+            try:
+                if dev.is_kernel_driver_active(intf.bInterfaceNumber):
+                    dev.detach_kernel_driver(intf.bInterfaceNumber)
+            except (NotImplementedError, usb.core.USBError):
+                pass
+
+            usb.util.claim_interface(dev, intf.bInterfaceNumber)
+            return PyUsbBulkTransport(dev, intf, ep_in, ep_out)
+        except usb.core.USBError as exc:
+            last_err = exc
+            errno = getattr(exc, "errno", None)
+            # macOS EACCES(13) / EBUSY(16) when PTPCamera owns the interface
+            if attempt == 0 and auto_kill_ptp and platform.system() == "Darwin":
+                release_macos_ptpcamera()
+                try:
+                    usb.util.dispose_resources(dev)
+                except Exception:
+                    pass
+                dev = _find_device()
+                if dev is None:
+                    break
+                continue
+            if errno in (13, 16) or "access" in str(exc).lower() or "busy" in str(exc).lower():
+                raise MtpUsbBusyError(
+                    "USB-интерфейс занят процессом macOS (PTPCamera). Нажмите «Освободить USB (PTPCamera)» и попробуйте снова."
+                ) from exc
+            raise MtpError(f"Ошибка USB: {exc}") from exc
+
+    raise MtpUsbBusyError(
+        f"Не удалось захватить USB-интерфейс OunceVault: {last_err}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# MTP Client (exact OunceVault / libhaze dialect)
+# ---------------------------------------------------------------------------
+class MtpClient:
+    def __init__(
+        self,
+        transport: Optional[BulkTransport] = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+    ):
+        self.transport: Optional[BulkTransport] = transport
+        self.chunk_size = max(512, (chunk_size // 1024) * 1024)
+        self._trans_id = 0
+        self.session_open = False
+        self._lock = threading.RLock()
+        self.device_info: Optional[DeviceInfo] = None
+
+    @property
+    def connected(self) -> bool:
+        return self.transport is not None and self.session_open
+
+    def _next_trans_id(self) -> int:
+        self._trans_id = (self._trans_id + 1) & 0xFFFFFFFF
+        if self._trans_id == 0:
+            self._trans_id = 1
+        return self._trans_id
+
+    def connect(self, auto_kill_ptp: bool = True) -> DeviceInfo:
+        with self._lock:
+            if self.transport is None:
+                self.transport = open_ouncevault_transport(auto_kill_ptp=auto_kill_ptp)
+            self._trans_id = 0
+            try:
+                self.open_session(1)
+            except MtpProtocolError as exc:
+                if exc.response_code != RESP_SESSION_ALREADY_OPEN:
+                    self.close()
+                    raise
+                self.session_open = True
+            except Exception:
+                self.close()
+                raise
+            self.device_info = self.get_device_info()
+            return self.device_info
+
+    def close(self) -> None:
+        with self._lock:
+            if self.transport is not None and self.session_open:
+                try:
+                    self.close_session()
+                except Exception:
+                    pass
+            self.session_open = False
+            if self.transport is not None:
+                try:
+                    self.transport.close()
+                except Exception:
+                    pass
+                self.transport = None
+            self.device_info = None
+
+    # ---- Low-level Bulk framing ----
+    def _send_bulk_out(self, payload: bytes, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
+        """Write a complete Bulk OUT container + ZLP if multiple of wMaxPacketSize."""
+        assert self.transport is not None
+        total = len(payload)
+        sent = 0
+        while sent < total:
+            end = min(total, sent + self.chunk_size)
+            self.transport.write(payload[sent:end], timeout_ms=timeout_ms)
+            sent = end
+        # Per libhaze PtpDataParser::Flush(), a transfer ending on wMaxPacketSize boundary
+        # requires a ZLP so the Switch USB controller completes the packet and sets m_eot.
+        if total > 0 and (total % self.transport.wMaxPacketSize) == 0:
+            self.transport.write(b"", timeout_ms=timeout_ms)
+
+    def _send_command(
+        self,
+        code: int,
+        params: Tuple[int, ...] = (),
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    ) -> int:
+        trans_id = self._next_trans_id()
+        body = b"".join(struct.pack("<I", p & 0xFFFFFFFF) for p in params)
+        pkt = pack_container_header(BULK_HEADER_LEN + len(body), CONTAINER_COMMAND, code, trans_id) + body
+        self._send_bulk_out(pkt, timeout_ms=timeout_ms)
+        return trans_id
+
+    def _read_packet_skip_zlp(self, max_size: int, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> bytes:
+        assert self.transport is not None
+        for _ in range(3):
+            pkt = self.transport.read(max_size, timeout_ms=timeout_ms)
+            if len(pkt) > 0:
+                return pkt
+        raise MtpProtocolError("Неожиданный пустой USB-пакет (ZLP) вместо заголовка контейнера")
+
+    def _read_container(
+        self,
+        expected_type: Optional[int] = None,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    ) -> Tuple[int, int, int, bytes]:
+        """Read a full in-memory MTP container (Data or Response) and consume trailing ZLP if any."""
+        assert self.transport is not None
+        first = self._read_packet_skip_zlp(self.chunk_size, timeout_ms=timeout_ms)
+        length, ctype, code, trans_id = unpack_container_header(first)
+        if expected_type is not None and ctype != expected_type:
+            raise MtpProtocolError(
+                f"Ожидался контейнер типа {expected_type}, получен {ctype} (code=0x{code:04X})",
+                response_code=code if ctype == CONTAINER_RESPONSE else None,
+            )
+        chunks = [first[BULK_HEADER_LEN:]]
+        received = len(first)
+        if length != SIZE_32BIT_SENTINEL:
+            while received < length:
+                need = min(self.chunk_size, length - received)
+                part = self.transport.read(need, timeout_ms=timeout_ms)
+                if not part:
+                    break
+                chunks.append(part)
+                received += len(part)
+        else:
+            # Unknown length: read until short packet or ZLP
+            while len(first) == self.chunk_size:
+                part = self.transport.read(self.chunk_size, timeout_ms=timeout_ms)
+                if not part:
+                    break
+                chunks.append(part)
+                received += len(part)
+                if len(part) < self.chunk_size:
+                    break
+        return ctype, code, trans_id, b"".join(chunks)
+
+    def _read_response(self, expected_trans_id: int, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> Tuple[int, List[int]]:
+        ctype, code, trans_id, payload = self._read_container(CONTAINER_RESPONSE, timeout_ms=timeout_ms)
+        if trans_id != expected_trans_id:
+            raise MtpProtocolError(
+                f"Несовпадение trans_id: ожидался {expected_trans_id}, получен {trans_id}",
+                response_code=code,
+            )
+        params = []
+        for off in range(0, len(payload) - (len(payload) % 4), 4):
+            params.append(struct.unpack_from("<I", payload, off)[0])
+        if code != RESP_OK:
+            raise MtpProtocolError(f"MTP ошибка 0x{code:04X}", response_code=code)
+        return code, params
+
+    def _transact_no_data(
+        self, code: int, params: Tuple[int, ...] = (), timeout_ms: int = DEFAULT_TIMEOUT_MS
+    ) -> List[int]:
+        trans_id = self._send_command(code, params, timeout_ms=timeout_ms)
+        _, resp_params = self._read_response(trans_id, timeout_ms=timeout_ms)
+        return resp_params
+
+    def _transact_data_in(
+        self, code: int, params: Tuple[int, ...] = (), timeout_ms: int = DEFAULT_TIMEOUT_MS
+    ) -> Tuple[bytes, List[int]]:
+        trans_id = self._send_command(code, params, timeout_ms=timeout_ms)
+        first = self._read_packet_skip_zlp(self.chunk_size, timeout_ms=timeout_ms)
+        length, ctype, rcode, rtid = unpack_container_header(first)
+        if ctype == CONTAINER_RESPONSE:
+            # Responder skipped Data phase and returned an error Response directly
+            if rcode != RESP_OK:
+                raise MtpProtocolError(f"MTP ошибка 0x{rcode:04X}", response_code=rcode)
+            return b"", []
+        if ctype != CONTAINER_DATA:
+            raise MtpProtocolError(f"Ожидался Data-контейнер, получен тип {ctype}")
+        chunks = [first[BULK_HEADER_LEN:]]
+        received = len(first)
+        if length != SIZE_32BIT_SENTINEL:
+            while received < length:
+                need = min(self.chunk_size, length - received)
+                part = self.transport.read(need, timeout_ms=timeout_ms)
+                if not part:
+                    break
+                chunks.append(part)
+                received += len(part)
+        data = b"".join(chunks)
+        _, resp_params = self._read_response(trans_id, timeout_ms=timeout_ms)
+        return data, resp_params
+
+    def _transact_data_out(
+        self, code: int, params: Tuple[int, ...], data: bytes, timeout_ms: int = DEFAULT_TIMEOUT_MS
+    ) -> List[int]:
+        trans_id = self._send_command(code, params, timeout_ms=timeout_ms)
+        total_len = BULK_HEADER_LEN + len(data)
+        hdr = pack_container_header(
+            total_len if total_len < SIZE_32BIT_SENTINEL else SIZE_32BIT_SENTINEL,
+            CONTAINER_DATA,
+            code,
+            trans_id,
+        )
+        self._send_bulk_out(hdr + data, timeout_ms=timeout_ms)
+        _, resp_params = self._read_response(trans_id, timeout_ms=timeout_ms)
+        return resp_params
+
+    # ---- High-level MTP Operations ----
+    def open_session(self, session_id: int = 1) -> None:
+        with self._lock:
+            self._transact_no_data(OP_OPEN_SESSION, (session_id,))
+            self.session_open = True
+
+    def close_session(self) -> None:
+        with self._lock:
+            try:
+                self._transact_no_data(OP_CLOSE_SESSION)
+            finally:
+                self.session_open = False
+
+    def get_device_info(self) -> DeviceInfo:
+        with self._lock:
+            data, _ = self._transact_data_in(OP_GET_DEVICE_INFO)
+            off = 0
+            # std_ver(u16), vendor_ext_id(u32), vendor_ext_ver(u16)
+            off += 8
+            _ext_desc, off = decode_ptp_string(data, off)
+            off += 2  # functional_mode(u16)
+            ops, off = decode_u16_array(data, off)
+            _events, off = decode_u16_array(data, off)
+            _dev_props, off = decode_u16_array(data, off)
+            _cap_fmts, off = decode_u16_array(data, off)
+            _play_fmts, off = decode_u16_array(data, off)
+            manufacturer, off = decode_ptp_string(data, off)
+            model, off = decode_ptp_string(data, off)
+            version, off = decode_ptp_string(data, off)
+            serial, off = decode_ptp_string(data, off)
+            return DeviceInfo(
+                manufacturer=manufacturer,
+                model=model,
+                version=version,
+                serial=serial,
+                operations=ops,
+            )
+
+    def get_storage_ids(self) -> List[int]:
+        with self._lock:
+            data, _ = self._transact_data_in(OP_GET_STORAGE_IDS)
+            ids, _ = decode_u32_array(data, 0)
+            return ids
+
+    def get_storage_info(self, storage_id: int) -> StorageInfo:
+        with self._lock:
+            data, _ = self._transact_data_in(OP_GET_STORAGE_INFO, (storage_id,))
+            st_type, fs_type, access_cap, max_cap, free_bytes, _free_imgs = struct.unpack_from(
+                "<HHHQQI", data, 0
+            )
+            off = 26
+            desc, off = decode_ptp_string(data, off)
+            vol, off = decode_ptp_string(data, off)
+            return StorageInfo(
+                storage_id=storage_id,
+                description=desc or f"Storage 0x{storage_id:08X}",
+                volume_label=vol,
+                max_capacity=max_cap,
+                free_space=free_bytes,
+                storage_type=st_type,
+                filesystem_type=fs_type,
+                access_capability=access_cap,
+            )
+
+    def get_storages(self) -> List[StorageInfo]:
+        with self._lock:
+            return [self.get_storage_info(sid) for sid in self.get_storage_ids()]
+
+    def get_object_handles(
+        self, storage_id: int, parent_handle: int = ROOT_PARENT, format_code: int = 0
+    ) -> List[int]:
+        with self._lock:
+            data, _ = self._transact_data_in(
+                OP_GET_OBJECT_HANDLES, (storage_id, format_code, parent_handle)
+            )
+            handles, _ = decode_u32_array(data, 0)
+            return handles
+
+    def get_object_size_64(self, handle: int) -> int:
+        with self._lock:
+            data, _ = self._transact_data_in(OP_MTP_GET_OBJECT_PROP_VALUE, (handle, PROP_OBJECT_SIZE))
+            if len(data) < 8:
+                raise MtpProtocolError(f"Short ObjectSize property: {len(data)} bytes")
+            return struct.unpack_from("<Q", data, 0)[0]
+
+    def get_object_info(self, handle: int) -> ObjectEntry:
+        with self._lock:
+            data, _ = self._transact_data_in(OP_GET_OBJECT_INFO, (handle,))
+            (
+                storage_id,
+                obj_format,
+                _prot_status,
+                comp_size,
+                _thumb_fmt,
+                _thumb_sz,
+                _thumb_w,
+                _thumb_h,
+                _img_w,
+                _img_h,
+                _img_d,
+                parent_obj,
+                assoc_type,
+                _assoc_desc,
+                _seq_num,
+            ) = struct.unpack_from("<IHHIHIIIIIIIHII", data, 0)
+            off = 52
+            filename, _ = decode_ptp_string(data, off)
+            is_folder = (obj_format == FMT_ASSOCIATION) or (assoc_type == ASSOC_GENERIC_FOLDER)
+            size = comp_size
+            if not is_folder and comp_size == SIZE_32BIT_SENTINEL:
+                try:
+                    size = self.get_object_size_64(handle)
+                except Exception:
+                    pass
+            return ObjectEntry(
+                handle=handle,
+                storage_id=storage_id,
+                parent_handle=parent_obj,
+                name=filename,
+                size=0 if is_folder else size,
+                is_folder=is_folder,
+                object_format=obj_format,
+            )
+
+    def list_dir(self, storage_id: int, parent_handle: int = ROOT_PARENT) -> List[ObjectEntry]:
+        with self._lock:
+            handles = self.get_object_handles(storage_id, parent_handle)
+            entries = [self.get_object_info(h) for h in handles]
+            entries.sort(key=lambda e: (not e.is_folder, e.name.lower()))
+            return entries
+
+    def create_folder(self, storage_id: int, parent_handle: int, name: str) -> int:
+        with self._lock:
+            if not name or "/" in name or "\\" in name:
+                raise MtpError("Недопустимое имя папки")
+            obj_info = (
+                struct.pack(
+                    "<IHHIHIIIIIIIHII",
+                    storage_id,
+                    FMT_ASSOCIATION,
+                    0,  # protection_status
+                    0,  # compressed_size
+                    0,  # thumb_format
+                    0,  # thumb_compressed_size
+                    0,  # thumb_width
+                    0,  # thumb_height
+                    0,  # image_width
+                    0,  # image_height
+                    0,  # image_depth
+                    0 if parent_handle == ROOT_PARENT else parent_handle,
+                    ASSOC_GENERIC_FOLDER,
+                    0,  # association_desc
+                    0,  # sequence_number
+                )
+                + encode_ptp_string(name)
+                + encode_ptp_string("")  # capture_date
+                + encode_ptp_string("")  # modification_date
+                + encode_ptp_string("")  # keywords
+            )
+            resp_params = self._transact_data_out(
+                OP_SEND_OBJECT_INFO, (storage_id, parent_handle), obj_info
+            )
+            if len(resp_params) < 3:
+                raise MtpProtocolError("SendObjectInfo не вернул handle новой папки")
+            return resp_params[2]
+
+    def delete_object(self, handle: int) -> None:
+        with self._lock:
+            self._transact_no_data(OP_DELETE_OBJECT, (handle,))
+
+    def rename_object(self, handle: int, new_name: str) -> None:
+        with self._lock:
+            if not new_name or "/" in new_name or "\\" in new_name:
+                raise MtpError("Недопустимое имя файла")
+            self._transact_data_out(
+                OP_MTP_SET_OBJECT_PROP_VALUE,
+                (handle, PROP_OBJECT_FILE_NAME),
+                encode_ptp_string(new_name),
+            )
+
+    def _send_object_prop_list(
+        self, storage_id: int, parent_handle: int, filename: str, total_size: int
+    ) -> int:
+        size_msb = (total_size >> 32) & 0xFFFFFFFF
+        size_lsb = total_size & 0xFFFFFFFF
+        # 2 properties: ObjectFileName (String) + ObjectSize (U64)
+        prop_payload = (
+            struct.pack("<I", 2)
+            + struct.pack("<IHH", 0, PROP_OBJECT_FILE_NAME, DTYPE_STRING)
+            + encode_ptp_string(filename)
+            + struct.pack("<IHHQ", 0, PROP_OBJECT_SIZE, DTYPE_U64, total_size)
+        )
+        resp_params = self._transact_data_out(
+            OP_MTP_SEND_OBJECT_PROP_LIST,
+            (storage_id, parent_handle, FMT_UNDEFINED, size_msb, size_lsb),
+            prop_payload,
+        )
+        if len(resp_params) < 3:
+            raise MtpProtocolError("SendObjectPropList не вернул handle объекта")
+        return resp_params[2]
+
+    def _send_object_info_file(
+        self, storage_id: int, parent_handle: int, filename: str, total_size: int
+    ) -> int:
+        size32 = SIZE_32BIT_SENTINEL if total_size >= SIZE_32BIT_SENTINEL else total_size
+        obj_info = (
+            struct.pack(
+                "<IHHIHIIIIIIIHII",
+                storage_id,
+                FMT_UNDEFINED,
+                0,
+                size32,
+                0, 0, 0, 0, 0, 0, 0,
+                0 if parent_handle == ROOT_PARENT else parent_handle,
+                ASSOC_UNDEFINED,
+                0,
+                0,
+            )
+            + encode_ptp_string(filename)
+            + encode_ptp_string("")
+            + encode_ptp_string("")
+            + encode_ptp_string("")
+        )
+        resp_params = self._transact_data_out(
+            OP_SEND_OBJECT_INFO, (storage_id, parent_handle), obj_info
+        )
+        if len(resp_params) < 3:
+            raise MtpProtocolError("SendObjectInfo не вернул handle объекта")
+        return resp_params[2]
+
+    def send_stream(
+        self,
+        storage_id: int,
+        parent_handle: int,
+        filename: str,
+        stream: BinaryIO,
+        total_size: int,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        use_prop_list: bool = True,
+    ) -> int:
+        """
+        Stream any file (including >4 GiB / 25+ GiB) directly over USB Bulk OUT.
+
+        Protocol guarantees for OunceVault (libhaze):
+          1. Announces exact 64-bit size via SendObjectPropList (0x9808) so OunceVault
+             sets FsCreateOption_BigFile for >= 0xFFFF0000 and creates size=0 instantly.
+          2. SendObject (0x100D) Data container uses length = 0xFFFFFFFF whenever
+             (12 + total_size) >= 0xFFFFFFFF.
+          3. Prepends the 12-byte Data header to the FIRST chunk so the header is NEVER
+             sent as a standalone 12-byte short packet (which would prematurely trigger
+             m_eot in libhaze's PtpDataParser::Flush!).
+          4. Every intermediate Bulk OUT write is exact self.chunk_size (4 MiB, aligned
+             to both 512 and 1024). Only the final chunk may be shorter.
+          5. If (12 + total_size) % wMaxPacketSize == 0, sends a trailing 0-byte ZLP.
+        """
+        with self._lock:
+            assert self.transport is not None
+            if use_prop_list:
+                handle = self._send_object_prop_list(storage_id, parent_handle, filename, total_size)
+            else:
+                handle = self._send_object_info_file(storage_id, parent_handle, filename, total_size)
+
+            trans_id = self._send_command(OP_SEND_OBJECT, (), timeout_ms=TRANSFER_TIMEOUT_MS)
+
+            total_wire = BULK_HEADER_LEN + total_size
+            hdr_len = total_wire if total_wire < SIZE_32BIT_SENTINEL else SIZE_32BIT_SENTINEL
+            header = pack_container_header(hdr_len, CONTAINER_DATA, OP_SEND_OBJECT, trans_id)
+
+            bytes_sent = 0
+            start_t = time.monotonic()
+            last_cb_t = 0.0
+
+            # First USB write carries the 12-byte header + up to (chunk_size - 12) file bytes
+            first_file_cap = self.chunk_size - BULK_HEADER_LEN
+            first_data = stream.read(min(first_file_cap, total_size)) if total_size > 0 else b""
+            first_pkt = header + first_data
+            self.transport.write(first_pkt, timeout_ms=TRANSFER_TIMEOUT_MS)
+            bytes_sent += len(first_data)
+
+            if progress_cb:
+                elapsed = max(1e-6, time.monotonic() - start_t)
+                mbps = (bytes_sent / (1024 * 1024)) / elapsed
+                eta = (total_size - bytes_sent) / (bytes_sent / elapsed) if bytes_sent > 0 else 0.0
+                progress_cb(bytes_sent, total_size, mbps, eta)
+                last_cb_t = time.monotonic()
+
+            # Stream remaining file bytes in exact chunk_size (4 MiB) USB Bulk writes
+            while bytes_sent < total_size:
+                if cancel_event is not None and cancel_event.is_set():
+                    # End the USB transfer cleanly with a short/ZLP packet if needed and abort
+                    try:
+                        if ((BULK_HEADER_LEN + bytes_sent) % self.transport.wMaxPacketSize) == 0:
+                            self.transport.write(b"", timeout_ms=3000)
+                        self._read_response(trans_id, timeout_ms=5000)
+                    except Exception:
+                        pass
+                    try:
+                        self.delete_object(handle)
+                    except Exception:
+                        pass
+                    raise MtpCancelled("Передача отменена пользователем")
+
+                want = min(self.chunk_size, total_size - bytes_sent)
+                chunk = stream.read(want)
+                if not chunk:
+                    raise MtpError(
+                        f"Неожиданный конец файла (отправлено {bytes_sent} из {total_size} байт)"
+                    )
+                self.transport.write(chunk, timeout_ms=TRANSFER_TIMEOUT_MS)
+                bytes_sent += len(chunk)
+
+                now = time.monotonic()
+                if progress_cb and (now - last_cb_t >= 0.1 or bytes_sent == total_size):
+                    elapsed = max(1e-6, now - start_t)
+                    bps = bytes_sent / elapsed
+                    mbps = bps / (1024 * 1024)
+                    eta = (total_size - bytes_sent) / bps if bps > 0 else 0.0
+                    progress_cb(bytes_sent, total_size, mbps, eta)
+                    last_cb_t = now
+
+            # Exact packet-boundary ZLP rule
+            if (total_wire % self.transport.wMaxPacketSize) == 0:
+                self.transport.write(b"", timeout_ms=TRANSFER_TIMEOUT_MS)
+
+            self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+            return handle
+
+    def send_file(
+        self,
+        storage_id: int,
+        parent_handle: int,
+        local_path: str,
+        remote_name: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        use_prop_list: bool = True,
+    ) -> int:
+        if not os.path.isfile(local_path):
+            raise MtpError(f"Файл не найден: {local_path}")
+        total_size = os.path.getsize(local_path)
+        name = remote_name or os.path.basename(local_path)
+        with open(local_path, "rb") as f:
+            return self.send_stream(
+                storage_id=storage_id,
+                parent_handle=parent_handle,
+                filename=name,
+                stream=f,
+                total_size=total_size,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                use_prop_list=use_prop_list,
+            )
+
+    def get_file(
+        self,
+        handle: int,
+        local_path: str,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
+        """Stream a file (including >4 GiB) from Switch 2 directly to local Mac disk."""
+        with self._lock:
+            assert self.transport is not None
+            total_size = self.get_object_size_64(handle)
+            trans_id = self._send_command(OP_GET_OBJECT, (handle,), timeout_ms=TRANSFER_TIMEOUT_MS)
+
+            first = self._read_packet_skip_zlp(self.chunk_size, timeout_ms=TRANSFER_TIMEOUT_MS)
+            _hdr_len, ctype, rcode, _rtid = unpack_container_header(first)
+            if ctype == CONTAINER_RESPONSE:
+                raise MtpProtocolError(f"GetObject ошибка 0x{rcode:04X}", response_code=rcode)
+            if ctype != CONTAINER_DATA:
+                raise MtpProtocolError(f"Ожидался Data-контейнер для GetObject, получен {ctype}")
+
+            received = 0
+            start_t = time.monotonic()
+            last_cb_t = 0.0
+            part_path = local_path + ".ovpart"
+
+            try:
+                with open(part_path, "wb") as out:
+                    initial_payload = first[BULK_HEADER_LEN:]
+                    if initial_payload:
+                        to_write = initial_payload[: max(0, total_size - received)]
+                        out.write(to_write)
+                        received += len(to_write)
+
+                    if progress_cb:
+                        elapsed = max(1e-6, time.monotonic() - start_t)
+                        mbps = (received / (1024 * 1024)) / elapsed
+                        eta = (total_size - received) / (received / elapsed) if received > 0 else 0.0
+                        progress_cb(received, total_size, mbps, eta)
+                        last_cb_t = time.monotonic()
+
+                    while received < total_size:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise MtpCancelled("Скачивание отменено пользователем")
+                        want = min(self.chunk_size, total_size - received)
+                        chunk = self.transport.read(want, timeout_ms=TRANSFER_TIMEOUT_MS)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        received += len(chunk)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_cb_t >= 0.1 or received == total_size):
+                            elapsed = max(1e-6, now - start_t)
+                            bps = received / elapsed
+                            mbps = bps / (1024 * 1024)
+                            eta = (total_size - received) / bps if bps > 0 else 0.0
+                            progress_cb(received, total_size, mbps, eta)
+                            last_cb_t = now
+
+                # Read Response container (automatically skips trailing 0-byte ZLP if Switch sent one)
+                self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+                os.replace(part_path, local_path)
+                return received
+            except Exception:
+                try:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                except Exception:
+                    pass
+                raise
+
+    def resolve_path(self, storage_id: int, remote_path: str) -> Tuple[int, Optional[ObjectEntry]]:
+        """Resolve a slash-separated path on a storage to (handle, ObjectEntry|None for root)."""
+        parts = [p for p in remote_path.strip("/").split("/") if p]
+        cur_handle = ROOT_PARENT
+        cur_entry: Optional[ObjectEntry] = None
+        for part in parts:
+            entries = self.list_dir(storage_id, cur_handle)
+            match = next((e for e in entries if e.name == part), None)
+            if match is None:
+                raise MtpError(f"Путь не найден на Switch: {remote_path}")
+            cur_handle = match.handle
+            cur_entry = match
+        return cur_handle, cur_entry

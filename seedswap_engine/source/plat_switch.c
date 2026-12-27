@@ -38,8 +38,12 @@ const char *pvfs_last_error(void) { return g_err; }
 
 static PadState *g_ov_pad = NULL;
 static bool g_ov_cancel = false;
-void ov_ss_set_pad(PadState *pad) { g_ov_pad = pad; }
-void ov_ss_reset_cancel(void) { g_ov_cancel = false; }
+static Thread *g_ov_main_thread = NULL;
+void ov_ss_set_pad(PadState *pad) {
+    g_ov_pad = pad;
+    g_ov_main_thread = threadGetSelf();
+}
+void ov_ss_reset_cancel(void) { __atomic_store_n(&g_ov_cancel, false, __ATOMIC_RELEASE); }
 
 bool plat_init(void) {
     Result rc = fsOpenSdCardFileSystem(&g_sd);
@@ -156,14 +160,19 @@ void plat_keep_awake(bool on) {
 }
 
 bool plat_poll_stop(void) {
-    if (g_exit || g_ov_cancel || !appletMainLoop()) {
-        g_exit = true;
+    if (__atomic_load_n(&g_exit, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_ov_cancel, __ATOMIC_ACQUIRE))
+        return true;
+    /* Never call appletMainLoop() or padUpdate() from a background worker thread. */
+    if (g_ov_main_thread && threadGetSelf() != g_ov_main_thread)
+        return false;
+    if (!appletMainLoop()) {
+        __atomic_store_n(&g_exit, true, __ATOMIC_RELEASE);
         return true;
     }
     if (g_ov_pad) {
         padUpdate(g_ov_pad);
         if (padGetButtonsDown(g_ov_pad) & HidNpadButton_B) {
-            g_ov_cancel = true;
+            __atomic_store_n(&g_ov_cancel, true, __ATOMIC_RELEASE);
             return true;
         }
     }
@@ -1639,11 +1648,20 @@ int home_launch_version(uint64_t app, uint32_t version) {
         rc = avmPushLaunchVersion(app, version);
         avmExit();
     }
+    Result nrc = nsInitialize();
+    if (R_SUCCEEDED(nrc)) {
+        nrc = nsPushLaunchVersion(app, version);
+        nsExit();
+    }
+    if (R_FAILED(nrc)) app_log("HOME: nsPushLaunchVersion(%016llx, %u) rc=0x%x", (unsigned long long)app, version, nrc);
     return R_FAILED(rc) ? home_fail("set the launch version", rc) : 0;
 }
 
 int home_control_invalidate(uint64_t app) {
     Result rc = serviceDispatchIn(&g_home_am, 404, app);
+    // cmd 418 (InvalidateApplicationControlCacheOfTheStage) is NOT used: on Switch 2 FW 23.0.1 it
+    // returned 0xf601 (SessionClosed). Only cmd 404 (InvalidateApplicationControlCache).
+    app_log("HOME: control_invalidate(%016llx): cmd404=0x%x", (unsigned long long)app, (unsigned)rc);
     return R_FAILED(rc) ? home_fail("clear the cached name and icon", rc) : 0;
 }
 
@@ -1673,6 +1691,149 @@ int home_version_list_write(const VersionEntry *e, uint32_t count) {
     }
     avmExit();
     return R_FAILED(rc) ? home_fail("write the version list", rc) : 0;
+}
+
+int home_version_list_entry(uint64_t app, VersionEntry *out) {
+    memset(out, 0, sizeof(*out));
+    Result rc = avmInitialize();
+    if (R_SUCCEEDED(rc)) {
+        rc = avmGetVersionListEntry(app, (AvmVersionListEntry *)out);
+        avmExit();
+    }
+    return R_FAILED(rc) ? -1 : 0;
+}
+
+static bool ascii_ci_find(const char *hay, size_t hlen, const char *needle, size_t *pos_out) {
+    size_t nlen = strlen(needle);
+    if (!nlen || hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+        }
+        if (j == nlen) { if (pos_out) *pos_out = i; return true; }
+    }
+    return false;
+}
+
+void home_diag_update_lock(uint64_t app, uint32_t installed_ver) {
+    app &= ~0xfffull;
+    uint64_t upd = app | 0x800ull;
+
+    Result arc = avmInitialize();
+    if (R_SUCCEEDED(arc)) {
+        u32 hi_avail = 0, hi_req = 0, lreq = 0;
+        Result r_avail = avmGetHighestAvailableVersion(app, upd, &hi_avail);
+        Result r_req   = avmGetHighestRequiredVersion(app, upd, &hi_req);
+        Result r_lreq  = avmGetLaunchRequiredVersion(app, &lreq);
+        AvmVersionListEntry e_base = {0}, e_upd = {0};
+        Result r_eb = avmGetVersionListEntry(app, &e_base);
+        Result r_eu = avmGetVersionListEntry(upd, &e_upd);
+        app_log("DIAG %016llx (inst v%u): hiAvail=%u(0x%x) hiReq=%u(0x%x) launchReq=%u(0x%x)",
+                (unsigned long long)app, installed_ver, hi_avail, r_avail, hi_req, r_req, lreq, r_lreq);
+        app_log("DIAG %016llx: vlEntry(base)=%u/%u(0x%x) vlEntry(upd)=%u/%u(0x%x)",
+                (unsigned long long)app, e_base.version, e_base.required, r_eb, e_upd.version, e_upd.required, r_eu);
+
+        AvmRequiredVersionEntry *reqs = malloc(512 * sizeof(*reqs));
+        if (reqs) {
+            u32 rc_n = 0;
+            Result r_rl = avmListRequiredVersion(reqs, 512, &rc_n);
+            int hits = 0;
+            u32 hit_v = 0;
+            if (R_SUCCEEDED(r_rl)) {
+                for (u32 i = 0; i < rc_n && i < 512; i++) {
+                    if (reqs[i].application_id == app || reqs[i].application_id == upd) {
+                        hits++;
+                        hit_v = reqs[i].version;
+                    }
+                }
+            }
+            app_log("DIAG %016llx: avmListRequiredVersion rc=0x%x total=%u match=%d(v%u)",
+                    (unsigned long long)app, r_rl, rc_n, hits, hit_v);
+            free(reqs);
+        }
+        avmExit();
+    } else {
+        app_log("DIAG %016llx: avmInitialize failed rc=0x%x", (unsigned long long)app, arc);
+    }
+
+    Result nrc = nsInitialize();
+    if (R_SUCCEEDED(nrc)) {
+        Result r_chk = nsCheckApplicationLaunchVersion(app);
+        s32 mc = 0;
+        Result r_mc = nsCountApplicationContentMeta(app, &mc);
+        u32 ns_max_v = 0;
+        int ns_metas = 0;
+        if (R_SUCCEEDED(r_mc) && mc > 0 && mc < 0x100) {
+            NsApplicationContentMetaStatus *st = malloc((size_t)mc * sizeof(*st));
+            if (st) {
+                s32 got = 0;
+                if (R_SUCCEEDED(nsListApplicationContentMetaStatus(app, 0, st, mc, &got))) {
+                    ns_metas = got;
+                    for (s32 i = 0; i < got; i++) {
+                        if ((st[i].meta_type == NcmContentMetaType_Application ||
+                             st[i].meta_type == NcmContentMetaType_Patch) &&
+                            st[i].version > ns_max_v)
+                            ns_max_v = st[i].version;
+                    }
+                }
+                free(st);
+            }
+        }
+        app_log("DIAG %016llx: nsCheckLaunchVer rc=0x%x nsMetas=%d(rc=0x%x) nsMaxVer=%u",
+                (unsigned long long)app, r_chk, ns_metas, r_mc, ns_max_v);
+        nsExit();
+    } else {
+        app_log("DIAG %016llx: nsInitialize failed rc=0x%x", (unsigned long long)app, nrc);
+    }
+
+    /* Read-only check of Switch 2 FunctionBlackList sysdata (0400000000000828) */
+    Result brc = romfsMountFromDataArchive(0x0400000000000828ULL, NcmStorageId_BuiltInSystem, "bl828");
+    if (R_SUCCEEDED(brc)) {
+        FILE *f = fopen("bl828:/blacklist.json", "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz > 0 && sz < 4 * 1024 * 1024) {
+                char *buf = malloc((size_t)sz + 1);
+                if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz) {
+                    buf[sz] = 0;
+                    char needle[17];
+                    snprintf(needle, sizeof(needle), "%016llx", (unsigned long long)app);
+                    size_t pos = 0;
+                    if (ascii_ci_find(buf, (size_t)sz, needle, &pos)) {
+                        size_t s0 = pos > 32 ? pos - 32 : 0;
+                        char snip[128];
+                        size_t k = 0;
+                        for (size_t j = s0; j < (size_t)sz && k + 1 < sizeof(snip); j++) {
+                            char ch = buf[j];
+                            snip[k++] = (ch == 13 || ch == 10 || ch == 9) ? ' ' : ch;
+                        }
+                        snip[k] = 0;
+                        app_log("DIAG %016llx: FunctionBlackList(0828) FOUND (size=%ld): %s",
+                                (unsigned long long)app, sz, snip);
+                    } else {
+                        app_log("DIAG %016llx: FunctionBlackList(0828) not found (size=%ld)",
+                                (unsigned long long)app, sz);
+                    }
+                }
+                free(buf);
+            } else {
+                app_log("DIAG %016llx: FunctionBlackList(0828) bad size=%ld", (unsigned long long)app, sz);
+            }
+            fclose(f);
+        } else {
+            app_log("DIAG %016llx: FunctionBlackList(0828) mounted but no blacklist.json", (unsigned long long)app);
+        }
+        romfsUnmount("bl828");
+    } else {
+        app_log("DIAG %016llx: FunctionBlackList(0828) mount rc=0x%x", (unsigned long long)app, brc);
+    }
 }
 
 static bool g_net_up;

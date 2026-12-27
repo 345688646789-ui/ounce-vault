@@ -469,6 +469,7 @@ static void make_nacp(uint8_t *nacp, uint32_t languages, uint64_t app_id, uint64
         nacp[0x318a] &= (uint8_t)~3u;
         if (src_id != app_id) {
             wr64(nacp + 0x3038, app_id);
+            wr64(nacp + 0x3070, app_id + 0x1000);
             wr64(nacp + 0x3078, app_id);
             if ((app_id >> 56) == 0x04) {
                 wr16(nacp + 0x34e0, 0x0401);

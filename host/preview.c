@@ -33,6 +33,9 @@ static void add_nup(OvNupState *ns, const char *rel, const char *name, uint64_t 
     it->size = sz;
     it->est_nand_bytes = est;
     it->is_split = split;
+    it->format = ov_nup_format_from_name(rel);
+    snprintf(it->fmt_label, sizeof(it->fmt_label), "%s", ov_nup_format_label(it->format));
+    it->needs_keys = (it->format != OV_DUMP_NUP);
     it->already_on_home = on_home;
     it->valid = true;
 }
@@ -80,7 +83,7 @@ int main(void) {
 
     // 1. NAND .nup tab
     v.tab = V2_TAB_NUP;
-    v.nup.view_home = false;
+    v.nup.view_mode = OV_NUP_VIEW_DUMPS;
     v.nup_sel = 0;
     ov_v2_render(fb, OV_SCREEN_W, &v);
     save("preview_nup");
@@ -90,13 +93,14 @@ int main(void) {
     snprintf(v.pending_nup_path, sizeof(v.pending_nup_path), "%s", v.nup.items[0].path);
     v.pending_nup_size = v.nup.items[0].size;
     v.pending_nup_need = v.nup.items[0].est_nand_bytes;
+    ov_nup_preflight(&v.nup, v.pending_nup_path, &v.pending_pf);
     v.modal = V2_MODAL_CONFIRM_NUP_INSTALL;
     ov_v2_render(fb, OV_SCREEN_W, &v);
     save("preview_nup_confirm");
     v.modal = V2_MODAL_NONE;
 
     // 3. HOME Titles sub-view
-    v.nup.view_home = true;
+    v.nup.view_mode = OV_NUP_VIEW_HOME;
     v.home_sel = 0;
     ov_v2_render(fb, OV_SCREEN_W, &v);
     save("preview_home_titles");

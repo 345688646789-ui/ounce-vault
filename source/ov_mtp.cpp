@@ -1,6 +1,8 @@
 #include "ov_mtp.h"
 #include "ov_fs.h"
 #include "ov_safety.h"
+#include "ov_nup.h"
+#include "nup_stream.h"
 #include <haze.h>
 #include <switch.h>
 #include <cstdio>
@@ -337,11 +339,272 @@ private:
     }
 };
 
+
+// =========================================================================
+// Storage 3: "3: Direct NUP Install (Stream)" — Virtual USB-C -> NAND HOME Sink
+// Streams incoming .nup bytes directly into SeedSwap NupStream + HomePrebuild
+// with zero temporary copy on SD or NAND!
+// =========================================================================
+struct MtpStreamJob {
+    NupStream stream;
+    Thread    worker;
+    bool      worker_started;
+    bool      ok;
+    char      filename[160];
+    char      result_msg[320];
+};
+
+static bool mtp_stream_prog_cb(void *ctx, float frac, const char *stage);
+static void mtp_stream_mark_active(bool active, uint64_t known_size);
+static void mtp_stream_mark_finalizing(void);
+
+static void mtp_stream_worker(void *arg) {
+    MtpStreamJob *job = static_cast<MtpStreamJob *>(arg);
+    if (!job) return;
+    job->ok = ov_nup_install_stream_to_home(&job->stream, mtp_stream_prog_cb, job,
+                                            job->result_msg, sizeof(job->result_msg));
+}
+
+class FsNupStream final : public haze::FileSystemProxyImpl {
+public:
+    FsNupStream() = default;
+    ~FsNupStream() { AbortActive(); }
+
+    const char *GetName() const override { return "stream:"; }
+    const char *GetDisplayName() const override { return "3: Direct NUP Install (Stream)"; }
+    bool MultiThreadTransfer(s64, bool) override { return false; }
+
+    Result GetTotalSpace(const char *, s64 *out) override {
+        uint64_t fb = 0;
+        if (ov_nup_nand_home_free(&fb)) { *out = static_cast<s64>(fb); return 0; }
+        *out = 64LL << 30;
+        return 0;
+    }
+
+    Result GetFreeSpace(const char *, s64 *out) override {
+        uint64_t fb = 0;
+        if (ov_nup_nand_home_free(&fb)) { *out = static_cast<s64>(fb); return 0; }
+        *out = 64LL << 30;
+        return 0;
+    }
+
+    Result GetEntryType(const char *path, FsDirEntryType *out_entry_type) override {
+        char rel[256];
+        if (!ExtractRel(path, rel, sizeof(rel))) return kErrBadPath;
+        if (rel[0] == '\0') {
+            *out_entry_type = FsDirEntryType_Dir;
+            return 0;
+        }
+        if (m_pending_name[0] && strcasecmp(rel, m_pending_name) == 0) {
+            *out_entry_type = FsDirEntryType_File;
+            return 0;
+        }
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+
+    Result CreateFile(const char *path, s64 size, u32) override {
+        char rel[256];
+        if (!ExtractRel(path, rel, sizeof(rel)) || rel[0] == '\0') return kErrBadPath;
+        const char *dot = std::strrchr(rel, '.');
+        if (!dot || strcasecmp(dot, ".nup") != 0) return kErrBadPath;
+        if (m_job) return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+        std::snprintf(m_pending_name, sizeof(m_pending_name), "%.159s", rel);
+        m_pending_size = size > 0 ? static_cast<uint64_t>(size) : 0;
+        return 0;
+    }
+
+    Result DeleteFile(const char *) override { return 0; }
+    Result RenameFile(const char *, const char *) override { return kErrBadPath; }
+
+    Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
+        if ((mode & FsOpenMode_Write) == 0) return kErrBadPath;
+        if (m_job) return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+        char rel[256];
+        if (!ExtractRel(path, rel, sizeof(rel)) || rel[0] == '\0') return kErrBadPath;
+
+        MtpStreamJob *job = new MtpStreamJob();
+        std::memset(job, 0, sizeof(*job));
+        std::snprintf(job->filename, sizeof(job->filename), "%.159s", rel);
+        uint64_t init_sz = m_pending_size > 0 ? m_pending_size : (1024ULL << 30);
+        nup_stream_init(&job->stream, job->filename, init_sz);
+
+        /* Run converter on a different core than the main UI thread and at lower
+         * priority (0x34 > 0x2C) so heavy CPU work (100+ MB NSO SHA/LZ4/patching)
+         * can never starve the cooperative main UI thread on Horizon OS. */
+        u64 core_mask = 0;
+        int here = svcGetCurrentProcessorNumber();
+        int worker_core = -2;
+        if (R_SUCCEEDED(svcGetInfo(&core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+            for (int c = 0; c < 4; ++c) {
+                if (c != here && c != 0 && ((core_mask >> c) & 1)) { worker_core = c; break; }
+            }
+            if (worker_core == -2) {
+                for (int c = 0; c < 4; ++c) {
+                    if (c != here && ((core_mask >> c) & 1)) { worker_core = c; break; }
+                }
+            }
+        }
+        Result rc = threadCreate(&job->worker, mtp_stream_worker, job, nullptr, 0x100000, 0x34, worker_core);
+        if (R_FAILED(rc) && worker_core != -2) {
+            rc = threadCreate(&job->worker, mtp_stream_worker, job, nullptr, 0x100000, 0x34, -2);
+        }
+        if (R_FAILED(rc)) {
+            nup_stream_destroy(&job->stream);
+            delete job;
+            return rc;
+        }
+        mtp_stream_mark_active(true, (m_pending_size > 0 && m_pending_size < (1024ULL << 30)) ? m_pending_size : 0);
+        rc = threadStart(&job->worker);
+        if (R_FAILED(rc)) {
+            mtp_stream_mark_active(false, 0);
+            threadClose(&job->worker);
+            nup_stream_destroy(&job->stream);
+            delete job;
+            return rc;
+        }
+        job->worker_started = true;
+        m_job = job;
+        std::memset(out_file, 0, sizeof(*out_file));
+        return 0;
+    }
+
+    Result GetFileSize(FsFile *, s64 *out_size) override {
+        *out_size = m_job ? static_cast<s64>(nup_stream_received(&m_job->stream)) : 0;
+        return 0;
+    }
+
+    Result SetFileSize(FsFile *, s64 size) override {
+        if (m_job && size > 0) {
+            mutexLock(&m_job->stream.mutex);
+            if (m_job->stream.write_pos == 0) {
+                m_job->stream.size = static_cast<uint64_t>(size);
+            }
+            mutexUnlock(&m_job->stream.mutex);
+        }
+        return 0;
+    }
+
+    Result ReadFile(FsFile *, s64, void *, u64, u32, u64 *out_bytes_read) override {
+        *out_bytes_read = 0;
+        return kErrBadPath;
+    }
+
+    Result WriteFile(FsFile *, s64 off, const void *buf, u64 write_size, u32) override {
+        if (!m_job) return kErrBadPath;
+        if (nup_stream_write(&m_job->stream, static_cast<uint64_t>(off), buf, static_cast<size_t>(write_size)) != 0) {
+            return MAKERESULT(Module_Libnx, LibnxError_IoError);
+        }
+        return 0;
+    }
+
+    void CloseFile(FsFile *) override {
+        if (!m_job) return;
+        mutexLock(&m_job->stream.mutex);
+        m_job->stream.size = m_job->stream.write_pos;
+        mutexUnlock(&m_job->stream.mutex);
+        nup_stream_finish(&m_job->stream);
+        mtp_stream_mark_finalizing();
+
+        if (m_job->worker_started) {
+            threadWaitForExit(&m_job->worker);
+            threadClose(&m_job->worker);
+        }
+
+        // Report final install result into live MTP UI banner
+        ReportResult(m_job->ok, m_job->result_msg);
+
+        nup_stream_destroy(&m_job->stream);
+        delete m_job;
+        m_job = nullptr;
+        m_pending_name[0] = '\0';
+        m_pending_size = 0;
+    }
+
+    Result CreateDirectory(const char *) override { return kErrBadPath; }
+    Result DeleteDirectoryRecursively(const char *) override { return kErrBadPath; }
+    Result RenameDirectory(const char *, const char *) override { return kErrBadPath; }
+
+    Result OpenDirectory(const char *, u32, FsDir *out_dir) override {
+        std::memset(out_dir, 0, sizeof(*out_dir));
+        return 0;
+    }
+    Result ReadDirectory(FsDir *, s64 *out_total_entries, size_t, FsDirectoryEntry *) override {
+        *out_total_entries = 0;
+        return 0;
+    }
+    Result GetDirectoryEntryCount(FsDir *, s64 *out_count) override {
+        *out_count = 0;
+        return 0;
+    }
+    void CloseDirectory(FsDir *) override {}
+
+private:
+    MtpStreamJob *m_job = nullptr;
+    char          m_pending_name[160] = "";
+    uint64_t      m_pending_size = 0;
+
+    static void ReportResult(bool ok, const char *msg);
+
+    void AbortActive() {
+        if (!m_job) return;
+        nup_stream_fail(&m_job->stream, "MTP session stopped.");
+        if (m_job->worker_started) {
+            threadWaitForExit(&m_job->worker);
+            threadClose(&m_job->worker);
+        }
+        mtp_stream_mark_active(false, 0);
+        nup_stream_destroy(&m_job->stream);
+        delete m_job;
+        m_job = nullptr;
+    }
+
+    bool ExtractRel(const char *in, char *out, size_t out_sz) const {
+        if (!in || !out || out_sz == 0) return false;
+        const char *p = in;
+        if (*p == '/') ++p;
+        if (strncasecmp(p, "stream:", 7) == 0) p += 7;
+        while (*p == '/') ++p;
+        if (has_bad_rel_chars(p)) return false;
+        std::snprintf(out, out_sz, "%s", p);
+        return true;
+    }
+};
+
 Mutex      g_mtp_mutex;
 OvMtpState g_mtp_shared;
 bool       g_mtp_running = false;
+bool       g_stream_active = false;
+uint64_t   g_known_file_size = 0;
 uint64_t   g_xfer_start_ticks = 0;
 uint64_t   g_last_offset = 0;
+
+static void mtp_stream_mark_active(bool active, uint64_t known_size) {
+    mutexLock(&g_mtp_mutex);
+    g_stream_active = active;
+    if (active) {
+        g_known_file_size = known_size;
+        g_mtp_shared.stream_finalizing = false;
+        g_mtp_shared.stream_done_ok = false;
+        g_mtp_shared.has_error = false;
+    } else {
+        g_mtp_shared.stream_finalizing = false;
+    }
+    mutexUnlock(&g_mtp_mutex);
+}
+
+static void mtp_stream_mark_finalizing(void) {
+    mutexLock(&g_mtp_mutex);
+    if (g_stream_active) {
+        g_mtp_shared.stream_finalizing = true;
+        g_mtp_shared.transferring = false;
+        std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "FINALIZING");
+        if (std::strncmp(g_mtp_shared.status_text, "Direct Stream", 13) != 0) {
+            std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                          "Stream received — Installing to HOME (please wait)...");
+        }
+    }
+    mutexUnlock(&g_mtp_mutex);
+}
 
 void update_storage_and_name(const char *raw_path) {
     const char *p = raw_path ? raw_path : "";
@@ -353,6 +616,10 @@ void update_storage_and_name(const char *raw_path) {
     } else if (strncasecmp(p, "sdmc:", 5) == 0) {
         std::snprintf(g_mtp_shared.active_storage, sizeof(g_mtp_shared.active_storage), "2: SD Card");
         p += 5;
+        while (*p == '/') ++p;
+    } else if (strncasecmp(p, "stream:", 7) == 0) {
+        std::snprintf(g_mtp_shared.active_storage, sizeof(g_mtp_shared.active_storage), "3: Direct NUP Install (Stream)");
+        p += 7;
         while (*p == '/') ++p;
     }
     std::snprintf(g_mtp_shared.current_file, sizeof(g_mtp_shared.current_file), "%.255s", p[0] ? p : "/");
@@ -382,8 +649,11 @@ void mtp_callback(const haze::CallbackData *data) {
         case haze::CallbackType_WriteBegin:
             g_mtp_shared.session_open = true;
             g_mtp_shared.transferring = true;
+            g_mtp_shared.stream_finalizing = false;
+            g_mtp_shared.stream_done_ok = false;
+            g_mtp_shared.has_error = false;
             g_mtp_shared.file_bytes_done = 0;
-            g_mtp_shared.file_bytes_total = 0;
+            g_mtp_shared.file_bytes_total = g_stream_active ? g_known_file_size : 0;
             g_mtp_shared.speed_mbps = 0.0;
             g_xfer_start_ticks = armGetSystemTick();
             g_last_offset = 0;
@@ -394,17 +664,23 @@ void mtp_callback(const haze::CallbackData *data) {
             break;
 
         case haze::CallbackType_WriteProgress: {
+            /* libhaze passes chunk start in .offset and chunk length in .size */
             uint64_t off = data->progress.offset > 0 ? static_cast<uint64_t>(data->progress.offset) : 0;
             uint64_t sz  = data->progress.size > 0 ? static_cast<uint64_t>(data->progress.size) : 0;
-            if (off > g_last_offset) {
-                g_mtp_shared.session_bytes += (off - g_last_offset);
-                g_last_offset = off;
+            uint64_t end = off + sz;
+            if (end > g_last_offset) {
+                g_mtp_shared.session_bytes += (end - g_last_offset);
+                g_last_offset = end;
             }
-            g_mtp_shared.file_bytes_done = off;
-            g_mtp_shared.file_bytes_total = sz;
+            g_mtp_shared.file_bytes_done = end;
+            if (g_known_file_size > 0 && end <= g_known_file_size) {
+                g_mtp_shared.file_bytes_total = g_known_file_size;
+            } else {
+                g_mtp_shared.file_bytes_total = 0;
+            }
             uint64_t ns = armTicksToNs(armGetSystemTick() - g_xfer_start_ticks);
             if (ns > 5000000ULL) {
-                g_mtp_shared.speed_mbps = (static_cast<double>(off) / (1024.0 * 1024.0)) / (static_cast<double>(ns) / 1e9);
+                g_mtp_shared.speed_mbps = (static_cast<double>(end) / (1024.0 * 1024.0)) / (static_cast<double>(ns) / 1e9);
             }
             break;
         }
@@ -412,12 +688,22 @@ void mtp_callback(const haze::CallbackData *data) {
         case haze::CallbackType_WriteEnd:
             g_mtp_shared.transferring = false;
             g_mtp_shared.files_transferred++;
-            if (g_mtp_shared.file_bytes_total > 0) {
-                g_mtp_shared.file_bytes_done = g_mtp_shared.file_bytes_total;
+            if (g_mtp_shared.file_bytes_done > 0) {
+                g_mtp_shared.file_bytes_total = g_mtp_shared.file_bytes_done;
             }
-            std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "IDLE");
-            std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
-                          "Transfer finished — Ready for more files");
+            g_known_file_size = 0;
+            if (g_stream_active) {
+                g_mtp_shared.stream_finalizing = true;
+                std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "FINALIZING");
+                if (std::strncmp(g_mtp_shared.status_text, "Direct Stream", 13) != 0) {
+                    std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                                  "Stream received — Installing to HOME (please wait)...");
+                }
+            } else {
+                std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "IDLE");
+                std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                              "Transfer finished — Ready for more files");
+            }
             break;
 
         case haze::CallbackType_ReadBegin:
@@ -470,6 +756,32 @@ void mtp_callback(const haze::CallbackData *data) {
     mutexUnlock(&g_mtp_mutex);
 }
 
+
+static bool mtp_stream_prog_cb(void *, float frac, const char *stage) {
+    mutexLock(&g_mtp_mutex);
+    if (stage && stage[0]) {
+        int pct = frac >= 0.0f ? static_cast<int>(frac * 100.0f + 0.5f) : 0;
+        if (pct > 100) pct = 100;
+        std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                      "Direct Stream (%d%%): %.90s", pct, stage);
+    }
+    mutexUnlock(&g_mtp_mutex);
+    return g_mtp_running;
+}
+
+void FsNupStream::ReportResult(bool ok, const char *msg) {
+    mutexLock(&g_mtp_mutex);
+    g_stream_active = false;
+    g_mtp_shared.stream_finalizing = false;
+    g_mtp_shared.transferring = false;
+    g_mtp_shared.has_error = !ok;
+    g_mtp_shared.stream_done_ok = ok;
+    std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "%s", ok ? "INSTALLED" : "ERROR");
+    std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                  "%.159s", (msg && msg[0]) ? msg : (ok ? "Direct NUP installed to HOME!" : "Direct NUP stream failed."));
+    mutexUnlock(&g_mtp_mutex);
+}
+
 } // namespace
 
 extern "C" {
@@ -500,6 +812,8 @@ bool ov_mtp_start(AppState *st) {
         entries.emplace_back(std::make_shared<FsSdCard>(sfs));
         g_mtp_shared.sd_exposed = true;
     }
+
+    entries.emplace_back(std::make_shared<FsNupStream>());
 
     if (entries.empty()) {
         g_mtp_shared.has_error = true;
@@ -541,6 +855,14 @@ void ov_mtp_sync_ui(AppState *st) {
     mutexLock(&g_mtp_mutex);
     st->mtp = g_mtp_shared;
     mutexUnlock(&g_mtp_mutex);
+}
+
+bool ov_mtp_is_stream_busy(void) {
+    if (!g_mtp_running) return false;
+    mutexLock(&g_mtp_mutex);
+    bool busy = g_stream_active || g_mtp_shared.stream_finalizing;
+    mutexUnlock(&g_mtp_mutex);
+    return busy;
 }
 
 } // extern "C"

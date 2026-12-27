@@ -1524,10 +1524,19 @@ static uint8_t *control_icon(Nca *n, const uint8_t *icon, size_t icon_n, size_t 
             pos += 0x20 + ((nlen + 3) & ~3u);
         }
     }
+    if (nacp && !icons && count < CONTROL_FILES) {
+        snprintf(names[count], sizeof(names[0]), "icon_AmericanEnglish.dat");
+        const char *fn = names[count];
+        f[count++] = (StagePfsFile){fn, icon, icon_n};
+        icons++;
+    }
     if (!nacp || !icons) {
         snprintf(why, whyn, "its control data has no %s", nacp ? "icon" : "control.nacp");
         goto done;
     }
+    app_log("HOME: control_icon tid=%016llx fmt=%u acd=%u plat=%u langs=0x%x icons=%d files=%d jpg=%zu",
+            (unsigned long long)rd64(n->header + 0x210), nacp[0x3215], nacp[0x3216], nacp[0x3217],
+            rd32(nacp + NACP_LANGS), icons, count, icon_n);
     if (!nupkg_control_nca(f, count, rd64(n->header + 0x210), &out, size)) snprintf(why, whyn, "not enough memory");
 done:
     free(nacp);
@@ -2510,6 +2519,7 @@ out:
     return ok;
 }
 
+static __attribute__((noinline)) bool upd_install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn);
 static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn) {
     Item *it = &j->items[index];
     Nca n;
@@ -3061,6 +3071,12 @@ bool home_install(const char *base_path, const char *update_path, const char *ke
             app_log("HOME: %016llx: device save %s", (unsigned long long)app, made ? "made" : "already there");
     }
     if (home_launch_version(app, j->info.version)) app_log("HOME: launch version not set (%s)", home_last_error());
+    {
+        char hide_err[240] = "";
+        if (!home_hide_update(app, j->info.version, hide_err, sizeof(hide_err)))
+            app_log("HOME: %016llx: update prompt not suppressed (%s)", (unsigned long long)app,
+                    hide_err[0] ? hide_err : "version list unchanged");
+    }
     if (home_control_invalidate(app)) app_log("HOME: name cache not cleared (%s)", home_last_error());
     if (!write_ini(j, true)) app_log("HOME: %s not marked complete (%s)", path, vfs_last_error());
     j->info.complete = true;
@@ -3253,12 +3269,14 @@ int home_set_icon(uint64_t app, const char *keys_path, const uint8_t *icon, size
     bool failed = false;
     for (const char *l = t; l && *l && kc < MAX_METAS; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
         if (!strncmp(l, "key=", 4) && unhex(l + 4, keys[kc], 16)) kc++;
+    HomeInstall in;
+    bool have_in = parse_install(t, &in);
     HomeWhere where = where_of(t);
-    free(t);
     uint8_t *m = malloc(META_MAX);
     char *kt = keys_read(keys_path);
     if (!m || !kt) {
         snprintf(err, errn, !m ? "Not enough memory." : "prod.keys is needed for the game's control data.");
+        free(t);
         free(m);
         free(kt);
         return -1;
@@ -3313,18 +3331,53 @@ int home_set_icon(uint64_t app, const char *keys_path, const uint8_t *icon, size
             goto close;
         }
     }
+    // Clear the control cache BEFORE re-pushing ApplicationRecord, so qlaunch redraws the tile
+    // from fresh Control data instead of the stale cache.
+    if (changed && home_control_invalidate(app)) app_log("HOME: name cache not cleared (%s)", home_last_error());
+    if (changed && !failed && kc > 0) {
+        // Re-push ApplicationRecord so Switch 2 qlaunch drops any stale/empty tile texture and reloads Control NCA.
+        if (home_record_exists(app) == 1 && home_record_delete(app)) {
+            app_log("HOME: %016llx: record delete before refresh failed (%s)",
+                    (unsigned long long)app, home_last_error());
+        } else if (push_entry(app, (const uint8_t *)keys, kc, t)) {
+            app_log("HOME: %016llx: record re-push failed (%s)",
+                    (unsigned long long)app, home_last_error());
+        } else {
+            if (have_in && in.version) home_launch_version(app, in.version);
+            app_log("HOME: %016llx: ApplicationRecord refreshed (%d meta key(s))", (unsigned long long)app, kc);
+        }
+    }
     if (changed && home_control_invalidate(app)) app_log("HOME: name cache not cleared (%s)", home_last_error());
     if (!ic && !failed) snprintf(err, errn, "The game has no control data on HOME.");
     r = failed || !ic ? -1 : changed > 0;
 close:
     home_close();
 out:
+    free(t);
     memset(kt, 0, strlen(kt));
     free(kt);
     free(m);
     free(ids);
     free(sizes);
     return r;
+}
+
+bool home_has_kept_icon(uint64_t app) {
+    app &= ~0xfffull;
+    char dir[SS_PATH_MAX + 32];
+    kept_dir(app, dir, sizeof(dir));
+    VfsEntry *e = NULL;
+    int cnt = 0;
+    if (vfs_list(VFS_SD, dir, &e, &cnt) != 0 || !e) return false;
+    bool found = false;
+    for (int i = 0; i < cnt; i++) {
+        if (!e[i].is_dir && ends_with(e[i].name, ".nca")) {
+            found = true;
+            break;
+        }
+    }
+    free(e);
+    return found;
 }
 
 static uint8_t *ini_keys(const char *t, int *n) {
@@ -3904,31 +3957,85 @@ bool home_hide_update(uint64_t app, uint32_t version, char *err, size_t errn) {
     uint32_t count = 0;
     VersionEntry *list = vl_read(&count, err, errn);
     if (!list) return false;
-    VersionEntry *hit = NULL;
-    for (uint32_t i = 0; i < count && !hit; i++)
-        if (list[i].app == app || list[i].app == (app | 0x800)) hit = &list[i];
     bool ok = true;
-    if (hit && (hit->version > version || hit->required > version)) {
-        char p[SS_PATH_MAX + 64], key[17], value[48];
-        vl_path(p, sizeof(p), "changes.ini");
-        char *rec = read_text(VFS_SD, p, 1 << 20);
-        snprintf(key, sizeof(key), "%016llx", (unsigned long long)hit->app);
-        snprintf(value, sizeof(value), "%u %u %u", hit->version, hit->required, version);
+    bool changed = false;
+    char p[SS_PATH_MAX + 64];
+    vl_path(p, sizeof(p), "changes.ini");
+    char *rec = NULL;
+    bool rec_loaded = false;
+    /* Lower every matching entry: the base id and the update id (app | 0x800),
+       including duplicates. Stopping at the first match left the other id high. */
+    for (uint32_t i = 0; ok && i < count; i++) {
+        if (list[i].app != app && list[i].app != (app | 0x800)) continue;
+        if (!(list[i].version > version || list[i].required > version)) continue;
+        if (!rec_loaded) {
+            rec = read_text(VFS_SD, p, 1 << 20);
+            rec_loaded = true;
+        }
+        char key[17], value[48];
+        snprintf(key, sizeof(key), "%016llx", (unsigned long long)list[i].app);
+        snprintf(value, sizeof(value), "%u %u %u", list[i].version, list[i].required, version);
         ini_text_set(&rec, key, value);
+        if (!rec) {
+            snprintf(err, errn, "%s couldn't be written. Nothing was changed.", p);
+            ok = false;
+            break;
+        }
+        uint32_t was = list[i].version, was_required = list[i].required;
+        list[i].version = version;
+        if (list[i].required > version) list[i].required = version;
+        changed = true;
+        app_log("HOME: version list: %016llx newest %u (was %u, required %u)", (unsigned long long)list[i].app,
+                version, was, was_required);
+    }
+    if (ok && !changed && count > 0) {
+        /* Fallback: check single-entry lookup for app|0x800 and app in case avmListVersionList omitted it */
+        uint64_t ids[2] = {app | 0x800, app};
+        for (int k = 0; ok && k < 2; k++) {
+            VersionEntry se;
+            if (home_version_list_entry(ids[k], &se) == 0 &&
+                (se.version > version || se.required > version)) {
+                bool exists = false;
+                for (uint32_t i = 0; i < count; i++) {
+                    if (list[i].app == ids[k]) { exists = true; break; }
+                }
+                if (!exists && count < VL_MAX) {
+                    if (!rec_loaded) {
+                        rec = read_text(VFS_SD, p, 1 << 20);
+                        rec_loaded = true;
+                    }
+                    char key[17], value[48];
+                    snprintf(key, sizeof(key), "%016llx", (unsigned long long)ids[k]);
+                    snprintf(value, sizeof(value), "%u %u %u", se.version, se.required, version);
+                    ini_text_set(&rec, key, value);
+                    if (!rec) {
+                        snprintf(err, errn, "%s couldn't be written. Nothing was changed.", p);
+                        ok = false;
+                        break;
+                    }
+                    list[count].app = ids[k];
+                    list[count].version = version;
+                    list[count].required = se.required > version ? version : se.required;
+                    count++;
+                    changed = true;
+                    app_log("HOME: version list (single fallback): %016llx newest %u (was %u, required %u)",
+                            (unsigned long long)ids[k], version, se.version, se.required);
+                }
+            }
+        }
+    }
+    if (ok && changed) {
         if (!rec || !write_text(VFS_SD, p, rec)) {
             snprintf(err, errn, "%s couldn't be written. Nothing was changed.", p);
             ok = false;
         } else {
-            uint32_t was = hit->version, was_required = hit->required;
-            hit->version = version;
-            if (hit->required > version) hit->required = version;
             ok = home_version_list_write(list, count) == 0;
             if (!ok) snprintf(err, errn, "The console's version list can't be written: %s", home_last_error());
-            else app_log("HOME: version list: %016llx newest %u (was %u, required %u)", (unsigned long long)hit->app,
-                         version, was, was_required);
         }
-        free(rec);
+    } else if (ok) {
+        app_log("HOME: version list (%u entries): no entry > v%u for %016llx", count, version, (unsigned long long)app);
     }
+    free(rec);
     free(list);
     return ok;
 }
@@ -4003,7 +4110,17 @@ bool home_repair_record(uint64_t app, char *err, size_t errn) {
             ok = false;
         } else {
             home_launch_version(app, in.version);
+
+            char e2[240] = "";
+            if (!home_hide_update(app, in.version, e2, sizeof(e2))) {
+                app_log("HOME: repair %016llx: version list not lowered (%s)", (unsigned long long)app,
+                        e2[0] ? e2 : "unknown error");
+            } else {
+                app_log("HOME: repair %016llx: version list checked for v%u (lowered only if it required a newer version)",
+                        (unsigned long long)app, in.version);
+            }
             home_control_invalidate(app);
+            home_diag_update_lock(app, in.version);
             app_log("HOME: repaired record for %016llx (%d meta key(s))", (unsigned long long)app, nl);
         }
         home_close();
@@ -4011,4 +4128,536 @@ bool home_repair_record(uint64_t app, char *err, size_t errn) {
     free(t);
     free(listed);
     return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Standalone update onto a game that is already on HOME.              */
+/* Writes the update's own NCAs (dump style, no program rebuild) and    */
+/* swaps the Patch content list on the HOME entry, keeping the base,   */
+/* DLC and any "beside" parts.                                         */
+/* ------------------------------------------------------------------ */
+
+static bool upd_same_app(uint64_t id, uint64_t app) {
+    return (id & ~0xFFFull) == (app & ~0xFFFull);
+}
+
+static bool upd_is_patch_of(const uint8_t *key, uint64_t app) {
+    return key[12] == META_PATCH && upd_same_app(rd64(key), app);
+}
+
+static int upd_list_record(uint64_t app, uint8_t (**out)[24]) {
+    *out = NULL;
+    for (int cap = 32; cap <= 4096; cap *= 2) {
+        uint8_t (*r)[24] = calloc((size_t)cap, 24);
+        if (!r) return -1;
+        int n = 0;
+        if (home_record_list(app, r, cap, &n)) {
+            free(r);
+            return -1;
+        }
+        if (n < cap) {
+            *out = r;
+            return n;
+        }
+        free(r);
+    }
+    return -1;
+}
+
+// Contents named by an installed content list (NCM blob written by meta_blob()).
+static int upd_meta_contents(const uint8_t key[16], uint8_t **ids) {
+    *ids = NULL;
+    size_t n = 0;
+    uint8_t *b = malloc(META_MAX);
+    if (!b) return -1;
+    if (home_meta_get(key, b, META_MAX, &n) || n < 8) {
+        free(b);
+        return -1;
+    }
+    uint16_t ext = rd16(b), count = rd16(b + 2);
+    size_t at = 8 + ext;
+    if (at + 0x18u * count > n) {
+        free(b);
+        return -1;
+    }
+    uint8_t *o = malloc(16 * (size_t)(count + 1));
+    if (!o) {
+        free(b);
+        return -1;
+    }
+    for (unsigned i = 0; i < count; i++) memcpy(o + 16 * i, b + at + 0x18 * i, 16);
+    free(b);
+    *ids = o;
+    return count;
+}
+
+static bool upd_id_in(const uint8_t *ids, int n, const uint8_t *id) {
+    for (int i = 0; ids && i < n; i++)
+        if (!memcmp(ids + 16 * i, id, 16)) return true;
+    return false;
+}
+
+static bool upd_read_codeinfo(uint64_t folder, uint8_t *data, int *count) {
+    char path[128];
+    *count = 0;
+    klfs_code_verification_path(folder, path, sizeof(path));
+    void *old = NULL;
+    size_t on = 0;
+    if (!read_blob(VFS_SD, path, KLFS_VERIFICATION_MAX * CODEINFO_ENTRY + 16, &old, &on) || !old) return false;
+    const uint8_t *o = old;
+    if (on >= 8 && !memcmp(o, "SSCI", 4)) {
+        if (o[4] == 2 && 8 + (size_t)o[5] * CODEINFO_ENTRY <= on) {
+            *count = o[5] < KLFS_VERIFICATION_MAX ? o[5] : KLFS_VERIFICATION_MAX;
+            memcpy(data, o + 8, (size_t)*count * CODEINFO_ENTRY);
+        }
+    } else {
+        size_t k = on / CODEINFO_ENTRY;
+        if (k > KLFS_VERIFICATION_MAX) k = KLFS_VERIFICATION_MAX;
+        *count = (int)k;
+        memcpy(data, o, k * CODEINFO_ENTRY);
+    }
+    free(old);
+    return true;
+}
+
+// Adds the update's code checks next to the base game's instead of replacing them.
+static __attribute__((noinline)) bool upd_merge_codeinfos(Job *j, char *err, size_t errn) {
+    for (int p = 0; p < j->program_count; p++) {
+        const uint64_t folder = j->programs[p] & ~0xfffull;
+        bool before = false;
+        for (int k = 0; k < p; k++) before |= (j->programs[k] & ~0xfffull) == folder;
+        if (before) continue;
+        uint8_t *data = malloc(KLFS_VERIFICATION_MAX * CODEINFO_ENTRY);
+        int count = 0;
+        if (!data) { snprintf(err, errn, "Not enough memory."); return false; }
+        upd_read_codeinfo(folder, data, &count);
+        int added = 0;
+        for (int i = 0; i < j->info_count; i++) {
+            if ((j->infos[i].program & ~0xfffull) != folder) continue;
+            bool dup = false;
+            for (int k = 0; k < count; k++)
+                dup |= !memcmp(data + CODEINFO_ENTRY * k, j->infos[i].entry, 0x20);
+            if (dup) continue;
+            if (count == KLFS_VERIFICATION_MAX) {
+                app_log("HOME: %016llx: code check list is full (%d); update code check left out",
+                        (unsigned long long)folder, KLFS_VERIFICATION_MAX);
+                continue;
+            }
+            memcpy(data + CODEINFO_ENTRY * count++, j->infos[i].entry, CODEINFO_ENTRY);
+            added++;
+        }
+        if (!added) { free(data); continue; }
+        char path[128], dir[64];
+        klfs_dir(folder, dir, sizeof(dir));
+        klfs_code_verification_path(folder, path, sizeof(path));
+        if (!mkdirs(VFS_SD, dir) || !write_whole(path, data, (size_t)count * CODEINFO_ENTRY)) {
+            snprintf(err, errn, "%s cannot be written (%s).", path, vfs_last_error());
+            free(data);
+            return false;
+        }
+        free(data);
+        app_log("HOME: %016llx: %d code check(s) of the update added (%d total)", (unsigned long long)folder, added, count);
+    }
+    return true;
+}
+
+static char *upd_ini_rewrite(const char *t, const Job *j, const uint8_t *new_ids, int new_n,
+                             const uint8_t *drop_ids, int drop_n, uint64_t app) {
+    size_t cap = strlen(t) + 64 * (size_t)(new_n + j->program_count + 2) + 64;
+    char *o = malloc(cap);
+    if (!o) return NULL;
+    size_t w = 0;
+    for (const char *l = t; l && *l;) {
+        const char *nl = strchr(l, '\n');
+        size_t len = nl ? (size_t)(nl - l) : strlen(l);
+        uint8_t id[16];
+        bool drop = false;
+        if (len >= 4 + 32 && !strncmp(l, "key=", 4) && unhex(l + 4, id, 16)) drop = upd_is_patch_of(id, app);
+        else if (len >= 8 + 32 && !strncmp(l, "content=", 8) && unhex(l + 8, id, 16))
+            drop = upd_id_in(drop_ids, drop_n, id) && !upd_id_in(new_ids, new_n, id);
+        if (!drop && len) {
+            memcpy(o + w, l, len);
+            w += len;
+            o[w++] = '\n';
+        }
+        l = nl ? nl + 1 : NULL;
+    }
+    o[w] = 0;
+    char h[33], line[64];
+    for (int m = 0; m < j->meta_count; m++) {
+        hex(j->metas[m].key, 16, h);
+        snprintf(line, sizeof(line), "key=%s\n", h);
+        if (w + strlen(line) < cap) { strcpy(o + w, line); w += strlen(line); }
+    }
+    for (int i = 0; i < new_n; i++) {
+        hex(new_ids + 16 * i, 16, h);
+        snprintf(line, sizeof(line), "content=%s\n", h);
+        if (w + strlen(line) < cap) { strcpy(o + w, line); w += strlen(line); }
+    }
+    for (int p = 0; p < j->program_count; p++) {
+        snprintf(line, sizeof(line), "codeinfo=%016llx\n", (unsigned long long)j->programs[p]);
+        bool have = false;
+        for (const char *q = o; (q = strstr(q, "codeinfo=")) != NULL; q += 9)
+            if (strtoull(q + 9, NULL, 16) == j->programs[p]) { have = true; break; }
+        if (!have && w + strlen(line) < cap) { strcpy(o + w, line); w += strlen(line); }
+    }
+    return o;
+}
+
+bool home_title_on_home(uint64_t app, bool *files_sd) {
+    app &= ~0xfffull;
+    if (files_sd) *files_sd = false;
+    char path[96];
+    ini_path(app, path, sizeof(path));
+    char *t = read_text(VFS_SD, path, 64 * 1024);
+    HomeInstall in;
+    bool ours = t && parse_install(t, &in) && in.complete;
+    if (ours && files_sd) *files_sd = in.files_sd;
+    free(t);
+    if (ours) return true;
+    bool found = false;
+    HomeWhere order[2] = {HOME_NAND, HOME_SD};
+    for (int i = 0; i < 2 && !found; i++) {
+        if (home_open(order[i])) continue;
+        uint8_t (*rec)[24] = NULL;
+        int n = upd_list_record(app, &rec);
+        for (int k = 0; k < n; k++)
+            if (rec[k][12] == META_APPLICATION && upd_same_app(rd64(rec[k]), app)) found = true;
+        free(rec);
+        home_close();
+    }
+    return found;
+}
+
+bool home_update_add(uint64_t app, const char *update_path, const char *keys_path, ProgressFn cb, HomeInstall *out,
+                     char *err, size_t errn) {
+    app &= ~0xfffull;
+    err[0] = 0;
+    if (!update_path || !update_path[0]) {
+        snprintf(err, errn, "No update file given.");
+        return false;
+    }
+    if (nup_is_name(update_path)) {
+        snprintf(err, errn, "A .nup can't be added as an update to a game on HOME.");
+        return false;
+    }
+    char ipath[96];
+    ini_path(app, ipath, sizeof(ipath));
+    char *ini = read_text(VFS_SD, ipath, 64 * 1024);
+    HomeInstall in;
+    memset(&in, 0, sizeof(in));
+    bool ours = ini && parse_install(ini, &in);
+    if (ours && !in.complete) {
+        snprintf(err, errn, "The install of %016llx didn't finish. Add it to HOME again first.", (unsigned long long)app);
+        free(ini);
+        return false;
+    }
+    if (ours && in.files_sd) {
+        snprintf(err, errn, "%016llx runs from its library copy on SD, where an original update can't be applied.",
+                 (unsigned long long)app);
+        free(ini);
+        return false;
+    }
+    if (!patches_ready(err, errn)) {
+        free(ini);
+        return false;
+    }
+
+    Job *j = calloc(1, sizeof(Job));
+    char *keys = NULL;
+    uint8_t (*rec)[24] = NULL, (*nrec)[24] = NULL;
+    uint8_t *old_ids = NULL, *new_ids = NULL, *drop_ids = NULL;
+    int old_n = 0, new_n = 0, drop_n = 0, rn = 0;
+    uint8_t old_patch[8][16];
+    int old_patch_n = 0;
+    bool *made = NULL;
+    char *nini = NULL;
+    bool ok = false, opened = false, wrote_meta = false, pushed = false, stopped = false;
+    uint32_t installed_ver = 0;
+    if (!j) {
+        snprintf(err, errn, "Not enough memory.");
+        free(ini);
+        return false;
+    }
+    j->t.files = HOME_FILES_DUMP;
+    j->t.where = HOME_NAND;
+
+    keys = keys_read(keys_path);
+    if (!keys) {
+        snprintf(err, errn, "prod.keys is needed to read the update (SD:/switch/prod.keys).");
+        goto out;
+    }
+    {
+        char e2[300];
+        if (!(j->f[0] = vfs_open(VFS_SD, update_path, false))) {
+            snprintf(err, errn, "%s cannot be opened (%s).", base_name(update_path), vfs_last_error());
+            goto out;
+        }
+        if (!(j->pkg[0] = pkg_open(vfs_cb, j->f[0], (uint64_t)vfs_size(j->f[0]), keys, e2, sizeof(e2)))) {
+            snprintf(err, errn, "%s: %s", base_name(update_path), e2);
+            goto out;
+        }
+    }
+    const PkgMeta *patch = NULL;
+    for (int k = 0; pkg_meta(j->pkg[0], META_PATCH, k); k++) {
+        const PkgMeta *m = pkg_meta(j->pkg[0], META_PATCH, k);
+        if (m->other_id == app || (!m->other_id && upd_same_app(m->title_id, app)) || upd_same_app(m->title_id, app)) {
+            if (!patch || m->version > patch->version) patch = m;
+        }
+    }
+    if (!patch) {
+        snprintf(err, errn, "%s is not an update for %016llx.", base_name(update_path), (unsigned long long)app);
+        goto out;
+    }
+    if (!add_meta(j, j->pkg[0], patch, err, errn)) goto out;
+    j->info.app_id = app;
+    j->info.version = patch->version;
+
+    // Locate the installed base and its storage.
+    HomeWhere where = HOME_NAND;
+    bool located = false;
+    if (ours) {
+        where = in.where;
+        if (!open_where(where, err, errn)) {
+            if (!err[0]) snprintf(err, errn, "Opening the title storage of %016llx failed.", (unsigned long long)app);
+            goto out;
+        }
+        opened = true;
+        located = home_record_exists(app) == 1;
+    } else {
+        HomeWhere order[2] = {HOME_NAND, HOME_SD};
+        for (int i = 0; i < 2 && !located; i++) {
+            if (home_open(order[i])) continue;
+            opened = true;
+            free(rec);
+            rec = NULL;
+            rn = upd_list_record(app, &rec);
+            bool has_app = false;
+            for (int k = 0; k < rn; k++) {
+                if (rec[k][12] == META_APPLICATION && upd_same_app(rd64(rec[k]), app)) {
+                    has_app = true;
+                    where = rec[k][16] == STORAGE_SD ? HOME_SD : HOME_NAND;
+                }
+            }
+            if (has_app && where == order[i]) located = true;
+            else { home_close(); opened = false; }
+        }
+    }
+    if (!located) {
+        snprintf(err, errn, "Base game %016llx is not installed on HOME.", (unsigned long long)app);
+        goto out;
+    }
+    j->info.where = where;
+    j->t.where = where;
+    free(rec);
+    rec = NULL;
+    rn = upd_list_record(app, &rec);
+    if (rn <= 0) {
+        // Fall back to the recorded keys of our own install.
+        int nl = 0;
+        uint8_t *lk = ours ? ini_keys(ini, &nl) : NULL;
+        if (!lk || nl <= 0) {
+            free(lk);
+            snprintf(err, errn, "The HOME entry of %016llx can't be read (%s).", (unsigned long long)app, home_last_error());
+            goto out;
+        }
+        rec = calloc((size_t)nl, 24);
+        if (!rec) { free(lk); snprintf(err, errn, "Not enough memory."); goto out; }
+        for (int i = 0; i < nl; i++) {
+            memcpy(rec[i], lk + 16 * i, 16);
+            rec[i][16] = where == HOME_NAND ? STORAGE_NAND : STORAGE_SD;
+        }
+        rn = nl;
+        free(lk);
+    }
+    bool has_app = false;
+    for (int i = 0; i < rn; i++) {
+        if (rec[i][12] == META_APPLICATION && upd_same_app(rd64(rec[i]), app)) has_app = true;
+        if (upd_is_patch_of(rec[i], app)) {
+            if (rd32(rec[i] + 8) > installed_ver) installed_ver = rd32(rec[i] + 8);
+            if (old_patch_n < 8 && memcmp(rec[i], j->metas[0].key, 16)) memcpy(old_patch[old_patch_n++], rec[i], 16);
+        }
+    }
+    if (!has_app) {
+        snprintf(err, errn, "The HOME entry of %016llx has no base game part.", (unsigned long long)app);
+        goto out;
+    }
+    if (ours && in.version > installed_ver) installed_ver = in.version;
+    if (patch->version < installed_ver) {
+        snprintf(err, errn, "This update is v%u, but v%u is already installed for %016llx.", patch->version,
+                 installed_ver, (unsigned long long)app);
+        goto out;
+    }
+
+    // Plan: bytes still to write, contents that are new.
+    int64_t need = 0;
+    made = calloc((size_t)j->item_count + 1, sizeof(bool));
+    new_ids = malloc(16 * ((size_t)j->item_count + 1));
+    if (!made || !new_ids) { snprintf(err, errn, "Not enough memory."); goto out; }
+    for (int i = 0; i < j->item_count; i++) {
+        memcpy(new_ids + 16 * new_n++, j->items[i].id, 16);
+        if (!home_content_has(j->items[i].id)) need += (int64_t)j->items[i].size;
+        if (j->items[i].plain && !j->pkg[0]->have_header_key) {
+            snprintf(err, errn, "This update's files are not encrypted. prod.keys is needed to put them on HOME.");
+            goto out;
+        }
+    }
+    j->info.bytes = need;
+    j->info.contents = j->item_count;
+    int64_t room = home_free_space();
+    if (room >= 0 && room < need + HOME_SPARE) {
+        char a[32], b[32];
+        fmt_bytes(need + HOME_SPARE, a, sizeof(a));
+        fmt_bytes(room, b, sizeof(b));
+        snprintf(err, errn, "The update needs %s %s; %s is free.", a, home_where_name(where), b);
+        goto out;
+    }
+    if (plat_signature_patches() != 1) {
+        int rc = plat_signature_patches_set(true);
+        if (plat_signature_patches() != 1) {
+            snprintf(err, errn, "Signature patches could not be turned on (0x%x).", (unsigned)rc);
+            goto out;
+        }
+    }
+
+    // Contents of the older patch(es), candidates for removal later.
+    for (int p = 0; p < old_patch_n; p++) {
+        uint8_t *ids = NULL;
+        int n = upd_meta_contents(old_patch[p], &ids);
+        if (n > 0) {
+            uint8_t *g = realloc(old_ids, 16 * (size_t)(old_n + n));
+            if (g) {
+                old_ids = g;
+                memcpy(old_ids + 16 * old_n, ids, 16 * (size_t)n);
+                old_n += n;
+            }
+        }
+        free(ids);
+    }
+
+    app_log("HOME: %016llx: adding update v%u from %s %s (installed v%u, %d HOME part(s), %d older patch(es))",
+            (unsigned long long)app, patch->version, base_name(update_path), home_where_name(where), installed_ver, rn,
+            old_patch_n);
+    int64_t done = 0;
+    for (int i = 0; i < j->item_count; i++) {
+        if (home_content_has(j->items[i].id)) continue;
+        made[i] = true;
+        if (!upd_install_item(j, i, cb, &done, &stopped, err, errn)) goto undo;
+    }
+    if (cb && !cb(1.0f, "Adding the update to HOME")) { stopped = true; snprintf(err, errn, "Stopped."); goto undo; }
+    if (!upd_merge_codeinfos(j, err, errn)) goto undo;
+    {
+        size_t n = 0;
+        uint8_t *blob = meta_blob(j, &j->metas[0], &n);
+        int r = blob ? home_meta_set(j->metas[0].key, blob, n) : -1;
+        free(blob);
+        if (r) {
+            snprintf(err, errn, "The update's content list could not be saved (%s).", home_last_error());
+            goto undo;
+        }
+        wrote_meta = true;
+    }
+
+    // New HOME entry: everything except older patches of this game, plus the new patch.
+    nrec = calloc((size_t)rn + 1, 24);
+    if (!nrec) { snprintf(err, errn, "Not enough memory."); goto undo; }
+    int nn = 0;
+    for (int i = 0; i < rn; i++)
+        if (!upd_is_patch_of(rec[i], app)) memcpy(nrec[nn++], rec[i], 24);
+    memcpy(nrec[nn], j->metas[0].key, 16);
+    nrec[nn][16] = where == HOME_NAND ? STORAGE_NAND : STORAGE_SD;
+    nn++;
+    pushed = true;
+    if ((home_record_exists(app) == 1 && home_record_delete(app)) ||
+        home_record_push_with(app, NULL, 0, (const uint8_t (*)[24])nrec, nn)) {
+        snprintf(err, errn, "The HOME entry could not be updated (%s).", home_last_error());
+        goto undo;
+    }
+
+    // Older patch content lists and data that nothing on the HOME entry uses any more.
+    drop_ids = malloc(16 * ((size_t)old_n + 1));
+    for (int p = 0; p < old_patch_n; p++)
+        if (home_meta_remove(old_patch[p]))
+            app_log("HOME: older update content list not removed (%s)", home_last_error());
+    for (int i = 0; drop_ids && i < old_n; i++) {
+        const uint8_t *id = old_ids + 16 * i;
+        if (upd_id_in(new_ids, new_n, id) || upd_id_in(drop_ids, drop_n, id)) continue;
+        bool used = false;
+        for (int k = 0; k < nn && !used; k++) {
+            uint8_t *ids = NULL;
+            int n = upd_meta_contents(nrec[k], &ids);
+            used = n > 0 && upd_id_in(ids, n, id);
+            free(ids);
+        }
+        if (used) continue;
+        memcpy(drop_ids + 16 * drop_n++, id, 16);
+        if (home_content_has(id) && home_content_delete(id))
+            app_log("HOME: older update data not removed (%s)", home_last_error());
+    }
+
+    if (ours) {
+        nini = upd_ini_rewrite(ini, j, new_ids, new_n, drop_ids, drop_n, app);
+        if (nini) {
+            char num[32];
+            snprintf(num, sizeof(num), "%u", patch->version);
+            ini_text_set(&nini, "version", num);
+            if (nini && !write_text(VFS_SD, ipath, nini))
+                app_log("HOME: %s not updated (%s)", ipath, vfs_last_error());
+        }
+    }
+
+    if (home_launch_version(app, patch->version)) app_log("HOME: launch version not set (%s)", home_last_error());
+    {
+        char hide_err[240] = "";
+        if (!home_hide_update(app, patch->version, hide_err, sizeof(hide_err)))
+            app_log("HOME: %016llx: update prompt not suppressed (%s)", (unsigned long long)app,
+                    hide_err[0] ? hide_err : "version list unchanged");
+    }
+    if (home_control_invalidate(app)) app_log("HOME: name cache not cleared (%s)", home_last_error());
+    home_diag_update_lock(app, patch->version);
+    app_log("HOME: %016llx updated to v%u (%d HOME part(s))", (unsigned long long)app, patch->version, nn);
+    if (out) {
+        if (ours) *out = in;
+        else memset(out, 0, sizeof(*out));
+        out->app_id = app;
+        out->version = patch->version;
+        out->where = where;
+        out->complete = true;
+    }
+    ok = true;
+    goto out;
+
+undo:
+    for (int i = 0; made && i < j->item_count; i++)
+        if (made[i] && home_content_has(j->items[i].id)) home_content_delete(j->items[i].id);
+    if (wrote_meta) home_meta_remove(j->metas[0].key);
+    if (pushed && rec && rn > 0) {
+        if (home_record_exists(app) == 1) home_record_delete(app);
+        if (home_record_push_with(app, NULL, 0, (const uint8_t (*)[24])rec, rn))
+            app_log("ERROR HOME: %016llx: its HOME entry could not be put back (%s)", (unsigned long long)app,
+                    home_last_error());
+    }
+    app_log("HOME: update of %016llx %s: %s", (unsigned long long)app, stopped ? "stopped" : "failed", err);
+out:
+    if (opened) home_close();
+    if (keys) memset(keys, 0, strlen(keys));
+    free(keys);
+    free(rec);
+    free(nrec);
+    free(old_ids);
+    free(new_ids);
+    free(drop_ids);
+    free(made);
+    free(nini);
+    free(ini);
+    job_close(j);
+    free(j);
+    if (!ok && !err[0])
+        snprintf(err, errn, "Adding the update to %016llx on HOME failed, but no step reported a reason.",
+                 (unsigned long long)app);
+    return ok;
+}
+
+static __attribute__((noinline)) bool upd_install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn) {
+    return install_item(j, index, cb, done, stopped, err, errn);
 }

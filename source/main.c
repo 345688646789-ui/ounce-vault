@@ -4,14 +4,19 @@
 #include "ov_safety.h"
 #include "ov_ui.h"
 #include "ov_v2.h"
+#include "ov_icons.h"
+#include "ov_modinst.h"
+#include "ov_touch.h"
 #include <switch.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <strings.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
 extern void ov_ss_set_pad(PadState *pad);
+static u64 touch_progress_buttons(void);
 
 static Framebuffer *g_fb;
 static PadState    *g_pad;
@@ -22,6 +27,15 @@ static void show_toast(V2State *v, const char *msg, uint32_t accent) {
     v->toast.accent_color = accent;
     v->toast.frames_left = 200;
 }
+
+// [-] cycles the UI theme from anywhere (tabs, modals, progress pumps) and saves it to SD.
+static bool theme_hotkey(u64 kdown) {
+    if (!(kdown & HidNpadButton_Minus)) return false;
+    ov_theme_set((ov_theme_get() + 1) % ov_theme_count());
+    ov_theme_save();
+    return true;
+}
+
 
 static void render_frame(void) {
     u32 stride_bytes = 0;
@@ -43,6 +57,27 @@ static void info_add(V2State *v, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(v->info_lines[v->info_count++], sizeof(v->info_lines[0]), fmt, ap);
     va_end(ap);
+}
+
+static int build_known_titles(const V2State *v, OvSaveKnownTitle *out, int cap) {
+    int n = v->nup.home_count < cap ? v->nup.home_count : cap;
+    for (int i = 0; i < n; i++) {
+        out[i].app_id = v->nup.home[i].app_id;
+        out[i].name   = v->nup.home[i].name;
+    }
+    return n;
+}
+
+static void saves_open_for_home(V2State *v, uint64_t app_id, const char *name) {
+    OvSaveKnownTitle known[256];
+    int n = build_known_titles(v, known, 256);
+    ov_saves_scan_title(&v->saves, app_id, name, known, n);
+}
+
+static void saves_run_everywhere_scan(V2State *v) {
+    OvSaveKnownTitle known[256];
+    int n = build_known_titles(v, known, 256);
+    ov_saves_scan_everywhere(&v->saves, known, n);
 }
 
 static void clamp_list(int count, int *sel, int *scroll, int rows) {
@@ -85,8 +120,195 @@ static void usb_stop(V2State *v) {
     files_list(v);
 }
 
+static int count_log_lines(void) {
+    const char *s = ov_nup_get_log();
+    int n = 0;
+    for (const char *p = s; p && *p;) {
+        n++;
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return n;
+}
+
+static void open_incomplete_view(V2State *v) {
+    if (v->tab == V2_TAB_USB) usb_stop(v);
+    v->tab = V2_TAB_NUP;
+    ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+    v->nup.view_mode = OV_NUP_VIEW_INCOMPLETE;
+    clamp_list(v->nup.incomplete_count, &v->inc_sel, &v->inc_scroll, 5);
+}
+
+static int find_incomplete_home_idx(const OvNupState *ns, int inc_pos) {
+    int k = 0;
+    for (int i = 0; i < ns->home_count; i++) {
+        if (!ns->home[i].complete) {
+            if (k == inc_pos) return i;
+            k++;
+        }
+    }
+    return -1;
+}
+
+// Load at most ONE visible (or near-visible) uncached icon per frame, strictly OUTSIDE render_frame()
+static void pump_visible_icons(const V2State *v) {
+    if (v->tab != V2_TAB_NUP || v->modal != V2_MODAL_NONE) return;
+    const OvNupState *ns = &v->nup;
+    if (ns->view_mode == OV_NUP_VIEW_DUMPS && ns->count > 0) {
+        int start = v->nup_scroll > 1 ? v->nup_scroll - 1 : 0;
+        int end = v->nup_scroll + 8;
+        if (end > ns->count) end = ns->count;
+        for (int i = start; i < end; i++) {
+            if (!ov_icons_has_dump(ns->items[i].path)) {
+                ov_icons_load_dump(ns->items[i].path, ns->keys_path);
+                return;
+            }
+        }
+    } else if (ns->view_mode == OV_NUP_VIEW_HOME && ns->home_count > 0) {
+        int start = v->home_scroll > 1 ? v->home_scroll - 1 : 0;
+        int end = v->home_scroll + 8;
+        if (end > ns->home_count) end = ns->home_count;
+        for (int i = start; i < end; i++) {
+            if (!ov_icons_has_home(ns->home[i].app_id)) {
+                ov_icons_load_home(ns->home[i].app_id);
+                return;
+            }
+        }
+    }
+}
+
+
+static void modinst_rescan(V2State *v) {
+    OvModHomeTitle *home = NULL;
+    int n = v->nup.home_count;
+    if (n > 0) {
+        home = (OvModHomeTitle *)calloc((size_t)n, sizeof(OvModHomeTitle));
+        if (home) {
+            for (int i = 0; i < n; i++) {
+                home[i].tid = v->nup.home[i].app_id;
+                snprintf(home[i].name, sizeof(home[i].name), "%.127s", v->nup.home[i].name);
+            }
+        } else n = 0;
+    }
+    ov_modinst_scan(&v->modinst, home, n);
+    free(home);
+    clamp_list(v->modinst.count, &v->modinst.sel, &v->modinst.scroll, 7);
+}
+
+static void mod_lookup_name(V2State *v, const char *tid_hex) {
+    v->mod_target_name[0] = 0;
+    uint64_t tid = strtoull(tid_hex, NULL, 16);
+    for (int i = 0; i < v->nup.home_count; i++) {
+        if (v->nup.home[i].app_id == tid) {
+            snprintf(v->mod_target_name, sizeof(v->mod_target_name), "%.127s", v->nup.home[i].name);
+            return;
+        }
+    }
+    snprintf(v->mod_target_name, sizeof(v->mod_target_name), "Title not found on HOME");
+}
+
+static void mod_open_picker(V2State *v) {
+    v->mod_pick_sel = 0;
+    v->mod_pick_scroll = 0;
+    uint64_t tid = strtoull(v->mod_target_tid, NULL, 16);
+    for (int i = 0; i < v->nup.home_count && tid; i++) {
+        if (v->nup.home[i].app_id == tid) { v->mod_pick_sel = i; break; }
+    }
+    clamp_list(v->nup.home_count, &v->mod_pick_sel, &v->mod_pick_scroll, 7);
+    v->modal = V2_MODAL_MOD_PICK;
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t last_render;
+    uint64_t speed_tick;   // start of current speed window
+    uint64_t speed_done;   // bytes done at start of current speed window
+    bool rendered;
+} ModProgCtx;
+
+static bool mod_progress_cb(void *ctx, uint64_t done, uint64_t total, int files_done, int files_total, const char *cur) {
+    ModProgCtx *p = (ModProgCtx *)ctx;
+    V2State *v = g_v;
+    padUpdate(g_pad);
+    v->prog_done = done;
+    v->prog_total = total;
+    uint64_t now = armGetSystemTick();
+    // Redraw (software 1280x720 raster + VSync) at most every 250 ms; the first call always draws.
+    // Cancel (B / touch) is still polled on every callback (~150 ms).
+    bool do_render = !p->rendered || armTicksToNs(now - p->last_render) >= 250000000ULL || (total && done >= total);
+    if (do_render) {
+        uint64_t win = armTicksToNs(now - p->speed_tick);
+        if (p->rendered && win >= 200000000ULL && done >= p->speed_done) {
+            // Live speed over the recent window, so the readout tracks the real current rate.
+            v->prog_speed = ((double)(done - p->speed_done) / (1024.0 * 1024.0)) / ((double)win / 1e9);
+            p->speed_tick = now;
+            p->speed_done = done;
+        } else if (!p->rendered) {
+            uint64_t ns = armTicksToNs(now - p->start);
+            if (ns > 1000000ULL) v->prog_speed = ((double)done / (1024.0 * 1024.0)) / ((double)ns / 1e9);
+            p->speed_tick = now;
+            p->speed_done = done;
+        }
+    }
+    char stage[160];
+    snprintf(stage, sizeof(stage), "Files: %d / %d", files_done, files_total);
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "%s", stage);
+    if (cur) snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", cur);
+    if (do_render) {
+        render_frame();
+        p->last_render = armGetSystemTick();
+        p->rendered = true;
+    }
+    u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
+    theme_hotkey(pk);
+    if (pk & HidNpadButton_B) { v->prog_cancel = true; return false; }
+    return appletMainLoop();
+}
+
+static void mod_do_install(V2State *v) {
+    if (v->modinst.sel < 0 || v->modinst.sel >= v->modinst.count) { v->modal = V2_MODAL_NONE; return; }
+    OvStagedMod m = v->modinst.items[v->modinst.sel];
+    v->prog_done = 0;
+    v->prog_total = m.unpacked;
+    v->prog_pct = 0;
+    v->prog_speed = 0;
+    v->prog_cancel = false;
+    v->prog_cancellable = true;
+    snprintf(v->prog_title, sizeof(v->prog_title), "Installing LayeredFS Mod");
+    snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", m.name);
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "Preparing...");
+    v->modal = V2_MODAL_PROGRESS;
+    render_frame();
+
+    ov_fs_refresh_space(&v->fs);
+    ModProgCtx pc = { armGetSystemTick(), 0, 0, 0, false };
+    char msg[300] = "";
+    bool ok = ov_modinst_install(&m, v->mod_target_tid, v->fs.sd_info.free_bytes, v->fs.sd_info.mounted,
+                                 mod_progress_cb, &pc, msg, sizeof(msg));
+    v->prog_cancellable = false;
+    ov_fs_refresh_space(&v->fs);
+    ov_kaihen_scan(&v->kaihen, &v->nup);
+    if (ok) {
+        v->mod_last_installed = m;
+        struct stat sb;
+        v->mod_last_source_exists = (stat(m.path, &sb) == 0);
+        snprintf(v->mod_result_msg, sizeof(v->mod_result_msg), "%.299s", msg);
+        v->modal = V2_MODAL_MOD_POST;
+    } else {
+        v->modal = V2_MODAL_NONE;
+        info_reset(v, "Mod install failed", true);
+        info_add(v, "%.175s", msg);
+        v->modal = V2_MODAL_INFO;
+    }
+}
+
 static void switch_tab(V2State *v, int dir) {
     V2Tab old = v->tab;
+    if (old == V2_TAB_USB && v->usb_running && ov_mtp_is_stream_busy()) {
+        show_toast(v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
+        return;
+    }
     v->tab = (V2Tab)(((int)v->tab + dir + V2_TAB_COUNT) % V2_TAB_COUNT);
     if (old == V2_TAB_USB && v->tab != V2_TAB_USB) usb_stop(v);
     if (v->tab == V2_TAB_USB) usb_start(v);
@@ -94,11 +316,109 @@ static void switch_tab(V2State *v, int dir) {
         ov_nup_scan(&v->nup, v->fs.user_info.mounted);
         clamp_list(v->nup.count, &v->nup_sel, &v->nup_scroll, 6);
         clamp_list(v->nup.home_count, &v->home_sel, &v->home_scroll, 6);
+        clamp_list(v->nup.incomplete_count, &v->inc_sel, &v->inc_scroll, 5);
+    }
+    if (v->tab == V2_TAB_LOG) {
+        int nl = count_log_lines();
+        v->log_scroll = nl > 19 ? nl - 19 : 0;
     }
     if (v->tab == V2_TAB_LAUNCHER) ov_apps_scan(&v->apps, v->fs.user_info.mounted);
-    if (v->tab == V2_TAB_FORWARDERS) ov_fwd_scan(&v->fwd);
+    if (v->tab == V2_TAB_FORWARDERS) {
+        if (!v->fwd.scanned) ov_fwd_scan(&v->fwd);
+        clamp_list(v->fwd.count, &v->fwd_sel, &v->fwd_scroll, 7);
+    }
+    if (v->tab == V2_TAB_KAIHEN) {
+        if (!v->kaihen.scanned) ov_kaihen_scan(&v->kaihen, &v->nup);
+        if (!v->modinst.scanned) modinst_rescan(v);
+    }
     if (v->tab == V2_TAB_FILES) refresh_all(v);
     ov_fs_refresh_space(&v->fs);
+}
+
+
+static void fwd_pump(void *ctx, int pct, const char *stage) {
+    (void)ctx;
+    V2State *v = g_v;
+    padUpdate(g_pad);
+    v->prog_pct = pct;
+    v->prog_done = (uint64_t)pct;
+    v->prog_total = 100;
+    if (stage) snprintf(v->prog_stage, sizeof(v->prog_stage), "%.159s", stage);
+    render_frame();
+    theme_hotkey(padGetButtonsDown(g_pad));
+}
+
+static void prepare_fwd_confirm(V2State *v, const OvFwdApp *app) {
+    if (!app) return;
+    OvFwdApp app_copy = *app; // Copy first! app may point into v->fwd.apps[]
+    if (!v->fwd.scanned || v->fwd.donor_count == 0) ov_fwd_rescan_donors(&v->fwd);
+    v->pending_fwd_app = app_copy;
+    v->pending_fwd_salt = 0;
+    const OvDonor *dn = (v->fwd.donor_count > 0 && v->fwd.donor_sel >= 0 && v->fwd.donor_sel < v->fwd.donor_count)
+                            ? &v->fwd.donors[v->fwd.donor_sel] : NULL;
+    memset(&v->pending_fwd_opts, 0, sizeof(v->pending_fwd_opts));
+    v->pending_fwd_opts.title_id = ov_fwd_compute_tid(dn, app_copy.sd_path, 0);
+    v->pending_fwd_opts.no_user_select = true;
+    v->pending_fwd_opts.return_to_menu = false;
+    v->pending_fwd_opts.install_to_home = (dn && dn->sw2 && dn->has_codeinfo && v->nup.keys_present);
+    v->modal = V2_MODAL_CONFIRM_FWD_INSTALL;
+}
+
+static void do_fwd_install(V2State *v) {
+    const OvDonor *dn = (v->fwd.donor_count > 0 && v->fwd.donor_sel >= 0 && v->fwd.donor_sel < v->fwd.donor_count)
+                            ? &v->fwd.donors[v->fwd.donor_sel] : NULL;
+    v->pending_fwd_opts.install_to_home = (dn && dn->sw2 && dn->has_codeinfo && v->nup.keys_present);
+
+    v->prog_done = 0;
+    v->prog_total = 100;
+    v->prog_pct = 0;
+    v->prog_speed = 0;
+    v->prog_cancel = false;
+    v->prog_cancellable = false;
+    snprintf(v->prog_title, sizeof(v->prog_title), "%s",
+             v->pending_fwd_opts.install_to_home ? "Installing .nro Forwarder to HOME" : "Building Switch 2 Forwarder .nsp");
+    snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", v->pending_fwd_app.title);
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "Packaging ounce-hbloader + donor main.npdm...");
+    v->modal = V2_MODAL_PROGRESS;
+    render_frame();
+
+    bool need_restart = false;
+    uint64_t out_tid = 0;
+    char out_nsp[512] = "";
+    char out_msg[380] = "";
+    bool ok = ov_fwd_build_and_install(&v->fwd, &v->pending_fwd_app, &v->pending_fwd_opts,
+                                       v->nup.keys_present ? v->nup.keys_path : NULL,
+                                       fwd_pump, NULL, &need_restart, &out_tid,
+                                       out_nsp, sizeof(out_nsp), out_msg, sizeof(out_msg));
+    v->modal = V2_MODAL_NONE;
+    v->fwd_last_ok = ok;
+    snprintf(v->fwd_last, sizeof(v->fwd_last), "%.255s", out_msg);
+
+    if (ok) {
+        v->fwd.built_count++;
+        if (v->pending_fwd_opts.install_to_home) {
+            ov_fs_refresh_space(&v->fs);
+            ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+        }
+        info_reset(v, v->pending_fwd_opts.install_to_home ? "Forwarder Installed to HOME!" : "Forwarder .nsp Built", false);
+        info_add(v, "App: %.120s", v->pending_fwd_app.title);
+        info_add(v, "Title ID: %016llX  •  Target: sdmc:%s", (unsigned long long)out_tid, v->pending_fwd_app.sd_path);
+        info_add(v, "Package: %.165s", out_nsp);
+        if (v->pending_fwd_opts.install_to_home) {
+            if (need_restart) {
+                info_add(v, "Note: seedswap-sig plugin was deployed — relaunch kaiHEN once before launching.");
+            } else {
+                info_add(v, "Return to HOME and launch directly! Manage/remove anytime in NAND Games -> HOME Titles.");
+            }
+        } else {
+            info_add(v, "Place console prod.keys at SD:/switch/prod.keys to install directly to HOME.");
+        }
+        v->modal = V2_MODAL_INFO;
+    } else {
+        info_reset(v, "Forwarder Failed", true);
+        info_add(v, "%.175s", out_msg[0] ? out_msg : "Check Log tab for details.");
+        v->modal = V2_MODAL_INFO;
+    }
 }
 
 // ---------- progress pumps ----------
@@ -113,17 +433,10 @@ static bool copy_pump(void *ctx, uint64_t done, uint64_t total) {
     uint64_t ns = armTicksToNs(armGetSystemTick() - p->start);
     if (ns > 1000000ULL) v->prog_speed = ((double)done / (1024.0 * 1024.0)) / ((double)ns / 1e9);
     render_frame();
-    if (padGetButtonsDown(g_pad) & HidNpadButton_B) { v->prog_cancel = true; return false; }
+    u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
+    theme_hotkey(pk);
+    if (pk & HidNpadButton_B) { v->prog_cancel = true; return false; }
     return appletMainLoop();
-}
-
-static void fwd_progress(void *ctx, int pct, const char *stage) {
-    (void)ctx;
-    V2State *v = g_v;
-    v->prog_pct = pct;
-    snprintf(v->prog_stage, sizeof(v->prog_stage), "%s", stage ? stage : "");
-    padUpdate(g_pad);
-    render_frame();
 }
 
 static bool files_copy_pump(void *ctx) {
@@ -137,7 +450,9 @@ static bool files_copy_pump(void *ctx) {
     v->prog_speed = v->fs.progress.speed_mbps;
     v->prog_stage[0] = 0;
     render_frame();
-    if (padGetButtonsDown(g_pad) & HidNpadButton_B) return false;
+    u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
+    theme_hotkey(pk);
+    if (pk & HidNpadButton_B) return false;
     return appletMainLoop();
 }
 
@@ -159,7 +474,9 @@ static bool nup_progress_pump(void *ctx, float frac, const char *stage) {
         g_nup_last_render = now;
         padUpdate(g_pad);
         render_frame();
-        if (padGetButtonsDown(g_pad) & HidNpadButton_B) {
+        u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
+        theme_hotkey(pk);
+        if (pk & HidNpadButton_B) {
             v->prog_cancel = true;
             return false;
         }
@@ -167,24 +484,78 @@ static bool nup_progress_pump(void *ctx, float frac, const char *stage) {
     return appletMainLoop();
 }
 
+static int count_queued_dumps(const OvNupState *ns) {
+    int q = 0;
+    for (int i = 0; i < ns->count; i++) if (ns->items[i].queued) q++;
+    return q;
+}
+
 static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it) {
+    v->pending_is_queue = false;
+    v->pending_queue_count = 0;
+    v->pending_auto_delete = false;
     snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "%.511s", it->path);
     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "%.127s", it->name);
     v->pending_nup_tid = it->title_id;
     v->pending_nup_size = it->size;
     v->pending_nup_need = it->est_nand_bytes ? it->est_nand_bytes : it->size;
+    v->pending_nup_fmt = it->format;
+    v->pending_nup_addons = it->addons;
+    v->pending_nup_keys_missing = it->keys_missing;
+    ov_nup_preflight(&v->nup, it->path, &v->pending_pf);
+    v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
+}
+
+static void prepare_nup_queue_confirm(V2State *v) {
+    v->pending_is_queue = true;
+    v->pending_auto_delete = false;
+    v->pending_queue_count = 0;
+    v->pending_queue_need = 0;
+    v->pending_queue_size = 0;
+    memset(&v->pending_pf, 0, sizeof(v->pending_pf));
+    v->pending_pf.headroom_bytes = OV_SPACE_HEADROOM;
+    v->pending_pf.free_bytes = v->nup.nand_home_free;
+    v->pending_pf.journal_pending = v->nup.journal_pending;
+    v->pending_pf.ready = true;
+    snprintf(v->pending_pf.storage_label, sizeof(v->pending_pf.storage_label), "System Memory (NAND)");
+
+    for (int i = 0; i < v->nup.count; i++) {
+        const OvNupItem *it = &v->nup.items[i];
+        if (!it->queued) continue;
+        v->pending_queue_count++;
+        v->pending_queue_size += it->size;
+        v->pending_queue_need += it->est_nand_bytes ? it->est_nand_bytes : it->size;
+    }
+    v->pending_pf.required_bytes = v->pending_queue_need;
+    v->pending_pf.space_ok = (v->nup.nand_home_ready && v->nup.nand_home_free >= v->pending_queue_need + OV_SPACE_HEADROOM);
+    if (v->pending_pf.journal_pending) {
+        v->pending_pf.hard_blocked = true;
+        snprintf(v->pending_pf.hard_reason, sizeof(v->pending_pf.hard_reason),
+                 "Unfinished switch journal detected. Clear journal before batch install.");
+    } else if (!v->nup.nand_home_ready) {
+        v->pending_pf.hard_blocked = true;
+        snprintf(v->pending_pf.hard_reason, sizeof(v->pending_pf.hard_reason),
+                 "System Memory (NAND) HOME storage is not ready.");
+    }
+    snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "Batch Install Queue (%d item%s)",
+             v->pending_queue_count, v->pending_queue_count == 1 ? "" : "s");
+    snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "Sequential install from user:/project_spider/");
     v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
 }
 
 static void do_nup_install(V2State *v) {
-    snprintf(v->prog_title, sizeof(v->prog_title), "Installing .nup to HOME (System Memory)");
+    const char *fmt = ov_nup_format_label(v->pending_nup_fmt);
+    bool is_nup = (v->pending_nup_fmt == OV_DUMP_NUP);
+    snprintf(v->prog_title, sizeof(v->prog_title), "Installing %s to HOME (System Memory)", fmt);
     snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", v->pending_nup_name);
-    snprintf(v->prog_stage, sizeof(v->prog_stage), "Preparing direct NAND -> HOME stream...");
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "%s",
+             is_nup ? "Preparing direct NAND -> HOME stream..." : "Converting container & installing to HOME...");
     v->prog_done = 0;
     v->prog_total = 0;
     v->prog_pct = 0;
     v->prog_speed = 0;
     v->prog_cancel = false;
+    v->prog_cancellable = true;
     v->modal = V2_MODAL_PROGRESS;
     g_nup_last_render = 0;
     render_frame();
@@ -201,7 +572,26 @@ static void do_nup_install(V2State *v) {
 
     if (ok) {
         v->post_nup_need_restart = need_restart;
-        snprintf(v->post_nup_msg, sizeof(v->post_nup_msg), "%.399s", msg);
+        char del_note[96] = "";
+        if (v->pending_auto_delete) {
+            char derr[160] = "";
+            if (ov_nup_delete_source(v->pending_nup_path, derr, sizeof(derr))) {
+                snprintf(del_note, sizeof(del_note), " Source deleted.");
+                ov_fs_refresh_space(&v->fs);
+                ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+                clamp_list(v->nup.count, &v->nup_sel, &v->nup_scroll, 6);
+            }
+        }
+        snprintf(v->post_nup_msg, sizeof(v->post_nup_msg), "%.300s%s", msg, del_note);
+        // Auto-clear FunctionBlackList for every successful install (.nup/.nsp/.nsz/.xci/.xcz).
+        // Already-cleared consoles are a read-only no-op; any error is logged and never
+        // turns this successful installation into a failure.
+        char bl_note[96] = "";
+        if (ov_blacklist_auto_clear_on_install(bl_note, sizeof(bl_note)) == 1 && bl_note[0]) {
+            size_t used = strlen(v->post_nup_msg);
+            if (used + 1 < sizeof(v->post_nup_msg))
+                snprintf(v->post_nup_msg + used, sizeof(v->post_nup_msg) - used, " %s", bl_note);
+        }
         v->modal = V2_MODAL_POST_NUP_INSTALL;
     } else {
         info_reset(v, v->prog_cancel ? "Install cancelled" : "HOME install failed", !v->prog_cancel);
@@ -211,6 +601,72 @@ static void do_nup_install(V2State *v) {
     }
 }
 
+
+static void do_nup_queue_install(V2State *v) {
+    // Snapshot queued paths & names so rescanning between items does not invalidate indices
+    typedef struct { char path[512]; char name[128]; } QJob;
+    QJob *jobs = (QJob *)calloc(OV_MAX_NUPS, sizeof(QJob));
+    if (!jobs) return;
+    int total = 0;
+    for (int i = 0; i < v->nup.count && total < OV_MAX_NUPS; i++) {
+        if (!v->nup.items[i].queued) continue;
+        snprintf(jobs[total].path, sizeof(jobs[total].path), "%.511s", v->nup.items[i].path);
+        snprintf(jobs[total].name, sizeof(jobs[total].name), "%.127s", v->nup.items[i].name);
+        v->nup.items[i].queued = false;
+        total++;
+    }
+    if (total == 0) { free(jobs); return; }
+
+    int ok_cnt = 0, fail_cnt = 0, del_cnt = 0;
+    bool any_restart = false;
+    char last_err[200] = "";
+
+    for (int i = 0; i < total; i++) {
+        snprintf(v->prog_title, sizeof(v->prog_title), "Queue Install [%d/%d]", i + 1, total);
+        snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", jobs[i].name);
+        snprintf(v->prog_stage, sizeof(v->prog_stage), "Starting installation...");
+        v->prog_done = 0; v->prog_total = 0; v->prog_pct = 0; v->prog_speed = 0;
+        v->prog_cancel = false; v->prog_cancellable = true;
+        v->modal = V2_MODAL_PROGRESS;
+        g_nup_last_render = 0;
+        render_frame();
+
+        bool nr = false;
+        char msg[400] = "";
+        bool ok = ov_nup_install_path_to_home(&v->nup, jobs[i].path, nup_progress_pump, NULL,
+                                              &nr, msg, sizeof(msg));
+        if (nr) any_restart = true;
+        if (ok) {
+            ok_cnt++;
+            if (v->pending_auto_delete) {
+                char derr[160] = "";
+                if (ov_nup_delete_source(jobs[i].path, derr, sizeof(derr))) del_cnt++;
+            }
+            ov_fs_refresh_space(&v->fs);
+        } else {
+            fail_cnt++;
+            snprintf(last_err, sizeof(last_err), "%.199s", msg[0] ? msg : "Install failed");
+            if (v->prog_cancel) break;
+        }
+    }
+    free(jobs);
+
+    v->modal = V2_MODAL_NONE;
+    ov_fs_refresh_space(&v->fs);
+    ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+    clamp_list(v->nup.count, &v->nup_sel, &v->nup_scroll, 6);
+    clamp_list(v->nup.home_count, &v->home_sel, &v->home_scroll, 6);
+
+    char bl_note[96] = "";
+    if (ok_cnt > 0) ov_blacklist_auto_clear_on_install(bl_note, sizeof(bl_note));
+
+    info_reset(v, fail_cnt == 0 ? "Queue Install Complete!" : "Queue Install Finished (with errors)", fail_cnt > 0);
+    info_add(v, "Installed: %d / %d   •   Failed: %d   •   Sources auto-deleted: %d", ok_cnt, total, fail_cnt, del_cnt);
+    if (bl_note[0]) info_add(v, "%s", bl_note);
+    if (any_restart) info_add(v, "Note: seedswap-sig was deployed — relaunch kaiHEN once before playing.");
+    if (last_err[0]) info_add(v, "Last error: %.165s", last_err);
+    v->modal = V2_MODAL_INFO;
+}
 
 static bool g_launch_requested = false;
 
@@ -227,14 +683,14 @@ static void do_launch(V2State *v) {
     snprintf(v->prog_title, sizeof(v->prog_title), "Copying to SD run slot");
     snprintf(v->prog_file, sizeof(v->prog_file), "%s", a->path);
     snprintf(v->prog_stage, sizeof(v->prog_stage), "Target: " OV_RUN_SLOT);
-    v->prog_done = 0; v->prog_total = a->size ? a->size : 1; v->prog_speed = 0; v->prog_cancel = false;
+    v->prog_done = 0; v->prog_total = a->size ? a->size : 1; v->prog_speed = 0; v->prog_cancel = false; v->prog_cancellable = true;
     v->modal = V2_MODAL_PROGRESS;
     PumpT p = { armGetSystemTick() };
     char err[200];
     bool ok = ov_stage_run_slot(a->path, copy_pump, &p, err, sizeof(err));
     v->modal = V2_MODAL_NONE;
     if (!ok) {
-        if (v->prog_cancel) show_toast(v, "Launch cancelled", ov_rgb(245, 158, 11));
+        if (v->prog_cancel) show_toast(v, "Launch cancelled", ov_rgb(0xD9, 0xB4, 0x5A));
         else {
             info_reset(v, "Launch failed", true);
             info_add(v, "%s", err);
@@ -245,34 +701,6 @@ static void do_launch(V2State *v) {
     }
     envSetNextLoad(OV_RUN_SLOT, "\"" OV_RUN_SLOT "\"");
     g_launch_requested = true;
-}
-
-static void do_build(V2State *v) {
-    if (v->fwd.count <= 0) return;
-    snprintf(v->prog_title, sizeof(v->prog_title), "Building Switch 2 forwarder .nsp");
-    snprintf(v->prog_file, sizeof(v->prog_file), "%s", v->fwd.apps[v->fwd_sel].path);
-    v->prog_stage[0] = 0;
-    v->prog_done = 0; v->prog_total = 0; v->prog_pct = 0;
-    v->modal = V2_MODAL_PROGRESS;
-    char out[512], err[300];
-    out[0] = 0;
-    bool ok = ov_fwd_build(&v->fwd, v->fwd_sel, fwd_progress, NULL, out, sizeof(out), err, sizeof(err));
-    v->modal = V2_MODAL_NONE;
-    v->fwd_last_ok = ok;
-    if (ok) {
-        snprintf(v->fwd_last, sizeof(v->fwd_last), "%s", out);
-        info_reset(v, "Forwarder .nsp built and verified", false);
-        info_add(v, "%s", out);
-        info_add(v, "Target .nro: sdmc:%s", v->fwd.apps[v->fwd_sel].sd_path);
-        info_add(v, "SHA-256 / IVFC / NSO0 checks passed.");
-        info_add(v, "Nothing was installed to HOME. Installing comes in Stage 2B.");
-    } else {
-        snprintf(v->fwd_last, sizeof(v->fwd_last), "%s", err[0] ? err : "unknown error");
-        info_reset(v, "Forwarder build failed", true);
-        info_add(v, "%s", err[0] ? err : "unknown error");
-    }
-    v->modal = V2_MODAL_INFO;
-    ov_fs_refresh_space(&v->fs);
 }
 
 static bool at_files_root(const AppState *st) {
@@ -306,16 +734,28 @@ static void files_action(V2State *v, u64 kdown) {
                 info_add(v, "%s", full);
                 info_add(v, "Size: %s (%llu bytes)", sz, (unsigned long long)e->size);
                 size_t l = strlen(e->name);
-                if (st->active_tab == TAB_USER && ov_nup_is_nup_name(e->name) && ov_can_delete_path(full)) {
+                if (st->active_tab == TAB_USER && ov_nup_is_dump_name(e->name) && ov_can_delete_path(full)) {
+                    OvDumpFormat fmt = ov_nup_format_from_name(e->name);
                     snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "%.511s", full);
                     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "%.127s", e->name);
                     v->pending_nup_tid = 0;
                     v->pending_nup_size = e->size;
                     v->pending_nup_need = e->size;
+                    v->pending_nup_fmt = fmt;
+                    v->pending_nup_addons = 0;
+                    v->pending_nup_keys_missing = (fmt != OV_DUMP_NUP && !v->nup.keys_present);
+                    ov_nup_preflight(&v->nup, full, &v->pending_pf);
                     v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
                     return;
                 }
                 if (l > 4 && strcasecmp(e->name + l - 4, ".nro") == 0) {
+                    if (st->active_tab == TAB_SD) {
+                        OvFwdApp fapp;
+                        if (ov_fwd_inspect_nro(full, &fapp)) {
+                            prepare_fwd_confirm(v, &fapp);
+                            return;
+                        }
+                    }
                     OvApp m;
                     memset(&m, 0, sizeof(m));
                     snprintf(m.file, sizeof(m.file), "%.255s", e->name);
@@ -344,9 +784,9 @@ static void files_action(V2State *v, u64 kdown) {
 
     if (kdown & HidNpadButton_X) {
         if (st->active_tab != TAB_SD) {
-            show_toast(v, "Switch to SD CARD (ZR) to copy files into user:/project_spider/", ov_rgb(56, 189, 248));
+            show_toast(v, "Switch to SD CARD (ZR) to copy files into user:/project_spider/", ov_rgb(0x6F, 0xA8, 0x9B));
         } else if (!st->user_info.mounted) {
-            show_toast(v, "USER partition is not mounted!", ov_rgb(244, 63, 94));
+            show_toast(v, "USER partition is not mounted!", ov_rgb(0xD9, 0x6B, 0x6B));
         } else if (st->entry_count > 0 && st->selected < st->entry_count) {
             const FileEntry *e = &st->entries[st->selected];
             char src[OV_MAX_PATH], dst[OV_MAX_PATH];
@@ -358,11 +798,11 @@ static void files_action(V2State *v, u64 kdown) {
             if (ok) {
                 char msg[192];
                 snprintf(msg, sizeof(msg), "Copied '%s' -> user:/project_spider/", e->name);
-                show_toast(v, msg, ov_rgb(16, 185, 129));
+                show_toast(v, msg, ov_rgb(0x7A, 0xC2, 0x83));
             } else if (st->progress.cancel_requested) {
-                show_toast(v, "Copy cancelled", ov_rgb(245, 158, 11));
+                show_toast(v, "Copy cancelled", ov_rgb(0xD9, 0xB4, 0x5A));
             } else {
-                show_toast(v, "Copy failed (check free space)", ov_rgb(244, 63, 94));
+                show_toast(v, "Copy failed (check free space)", ov_rgb(0xD9, 0x6B, 0x6B));
             }
             refresh_all(v);
         }
@@ -374,7 +814,7 @@ static void files_action(V2State *v, u64 kdown) {
             char full[OV_MAX_PATH];
             ov_join_path(st->cur_path[st->active_tab], e->name, full, sizeof(full));
             if (!ov_can_delete_path(full)) {
-                show_toast(v, "READ-ONLY: Protected NAND path cannot be deleted!", ov_rgb(245, 158, 11));
+                show_toast(v, "READ-ONLY: Protected NAND path cannot be deleted!", ov_rgb(0xD9, 0xB4, 0x5A));
             } else {
                 snprintf(st->confirm_target_path, OV_MAX_PATH, "%s", full);
                 snprintf(st->confirm_target_name, sizeof(st->confirm_target_name), "%s", e->name);
@@ -382,6 +822,190 @@ static void files_action(V2State *v, u64 kdown) {
                 v->modal = V2_MODAL_CONFIRM_DELETE;
             }
         }
+    }
+}
+
+// ---------------- touchscreen ----------------
+static uint64_t g_touch_last_sample;
+static bool     g_touch_have_sample;
+
+static void touch_poll_hw(void) {
+    static HidTouchScreenState states[17];
+    size_t n = hidGetTouchScreenStates(states, 17);
+    if (n > 17) n = 17;
+    // states[0] is newest; walk oldest -> newest and skip samples already consumed.
+    for (size_t k = n; k-- > 0;) {
+        const HidTouchScreenState *ts = &states[k];
+        if (g_touch_have_sample && ts->sampling_number <= g_touch_last_sample) continue;
+        g_touch_last_sample = ts->sampling_number;
+        g_touch_have_sample = true;
+        int cnt = ts->count;
+        if (cnt < 0) cnt = 0;
+        if (cnt > 16) cnt = 16;
+        int pick = 0;
+        uint32_t tracked = 0;
+        if (cnt > 0 && ov_touch_finger_down(&tracked)) {
+            for (int j = 0; j < cnt; j++) {
+                if (ts->touches[j].finger_id == tracked) { pick = j; break; }
+            }
+        }
+        if (cnt > 0) {
+            ov_touch_sample(cnt, (int)ts->touches[pick].x, (int)ts->touches[pick].y, ts->touches[pick].finger_id);
+        } else {
+            ov_touch_sample(0, 0, 0, 0);
+        }
+    }
+}
+
+static u64 touch_keys_to_pad(uint32_t keys) {
+    u64 k = 0;
+    if (keys & OV_KEY_A) k |= HidNpadButton_A;
+    if (keys & OV_KEY_B) k |= HidNpadButton_B;
+    if (keys & OV_KEY_X) k |= HidNpadButton_X;
+    if (keys & OV_KEY_Y) k |= HidNpadButton_Y;
+    if (keys & OV_KEY_L) k |= HidNpadButton_L;
+    if (keys & OV_KEY_R) k |= HidNpadButton_R;
+    if (keys & OV_KEY_ZL) k |= HidNpadButton_ZL;
+    if (keys & OV_KEY_ZR) k |= HidNpadButton_ZR;
+    if (keys & OV_KEY_PLUS) k |= HidNpadButton_Plus;
+    if (keys & OV_KEY_MINUS) k |= HidNpadButton_Minus;
+    return k;
+}
+
+// Progress overlays: only a tap on the Cancel hint / backdrop (-> B) is honoured.
+static u64 touch_progress_buttons(void) {
+    touch_poll_hw();
+    OvTouchOut o;
+    ov_touch_take(&o);
+    return touch_keys_to_pad(o.keys & OV_KEY_B);
+}
+
+static void touch_select_row(V2State *v, int list, int idx, u64 *kdown, u64 *kheld) {
+    int *sel = NULL, *scroll = NULL, count = 0, rows = 1;
+    switch (list) {
+    case OV_LIST_APPS:        sel = &v->app_sel; scroll = &v->app_scroll; count = v->apps.count; rows = 8; break;
+    case OV_LIST_NUP_DUMPS:   sel = &v->nup_sel; scroll = &v->nup_scroll; count = v->nup.count; rows = 6; break;
+    case OV_LIST_HOME:        sel = &v->home_sel; scroll = &v->home_scroll; count = v->nup.home_count; rows = 6; break;
+    case OV_LIST_INCOMPLETE:  sel = &v->inc_sel; scroll = &v->inc_scroll; count = v->nup.incomplete_count; rows = 5; break;
+    case OV_LIST_FWD:         sel = &v->fwd_sel; scroll = &v->fwd_scroll; count = v->fwd.count; rows = 7; break;
+    case OV_LIST_KH_PLUGINS:  sel = &v->kaihen.plugin_sel; scroll = &v->kaihen.plugin_scroll; count = v->kaihen.plugin_count; rows = 7; break;
+    case OV_LIST_KH_MODS:     sel = &v->kaihen.mod_sel; scroll = &v->kaihen.mod_scroll; count = v->kaihen.mod_count; rows = 7; break;
+    case OV_LIST_MODINST:     sel = &v->modinst.sel; scroll = &v->modinst.scroll; count = v->modinst.count; rows = 7; break;
+    case OV_LIST_FILES:       sel = &v->fs.selected; scroll = &v->fs.scroll_offset; count = v->fs.entry_count; rows = 8; break;
+    case OV_LIST_SAVE_SLOTS:  sel = &v->saves.slot_sel; scroll = &v->saves.slot_scroll; count = v->saves.slot_count; rows = 5; break;
+    case OV_LIST_SAVE_BACKUPS: sel = &v->saves.backup_sel; scroll = &v->saves.backup_scroll; count = v->saves.backup_count; rows = 5; break;
+    case OV_LIST_SAVE_FOUND:  sel = &v->saves.found_sel; scroll = &v->saves.found_scroll; count = v->saves.found_count; rows = 5; break;
+    case OV_LIST_COVER:       sel = &v->cover.sel; scroll = &v->cover.scroll; count = v->cover.count; rows = 6; break;
+    case OV_LIST_MOD_PICK:    sel = &v->mod_pick_sel; scroll = &v->mod_pick_scroll; count = v->nup.home_count; rows = 7; break;
+    default: return;
+    }
+    if (idx < 0 || idx >= count) return;
+    if (ov_touch_row_activates(*sel, idx)) {
+        *kdown |= HidNpadButton_A;   // second tap on the selected row = A (confirmations still apply)
+    } else {
+        *sel = idx;
+        clamp_list(count, sel, scroll, rows);
+    }
+    (void)kheld;
+}
+
+static void touch_scroll_list(V2State *v, int list, int steps) {
+    if (steps == 0) return;
+    int *sel = NULL, *scroll = NULL, count = 0, rows = 1;
+    if (list == OV_LIST_LOG) {
+        int nl = count_log_lines();
+        int max_sc = nl > 19 ? nl - 19 : 0;
+        v->log_scroll += steps;
+        if (v->log_scroll < 0) v->log_scroll = 0;
+        if (v->log_scroll > max_sc) v->log_scroll = max_sc;
+        return;
+    }
+    switch (list) {
+    case OV_LIST_APPS:        sel = &v->app_sel; scroll = &v->app_scroll; count = v->apps.count; rows = 8; break;
+    case OV_LIST_NUP_DUMPS:   sel = &v->nup_sel; scroll = &v->nup_scroll; count = v->nup.count; rows = 6; break;
+    case OV_LIST_HOME:        sel = &v->home_sel; scroll = &v->home_scroll; count = v->nup.home_count; rows = 6; break;
+    case OV_LIST_INCOMPLETE:  sel = &v->inc_sel; scroll = &v->inc_scroll; count = v->nup.incomplete_count; rows = 5; break;
+    case OV_LIST_FWD:         sel = &v->fwd_sel; scroll = &v->fwd_scroll; count = v->fwd.count; rows = 7; break;
+    case OV_LIST_KH_PLUGINS:  sel = &v->kaihen.plugin_sel; scroll = &v->kaihen.plugin_scroll; count = v->kaihen.plugin_count; rows = 7; break;
+    case OV_LIST_KH_MODS:     sel = &v->kaihen.mod_sel; scroll = &v->kaihen.mod_scroll; count = v->kaihen.mod_count; rows = 7; break;
+    case OV_LIST_MODINST:     sel = &v->modinst.sel; scroll = &v->modinst.scroll; count = v->modinst.count; rows = 7; break;
+    case OV_LIST_FILES:       sel = &v->fs.selected; scroll = &v->fs.scroll_offset; count = v->fs.entry_count; rows = 8; break;
+    case OV_LIST_SAVE_SLOTS:  sel = &v->saves.slot_sel; scroll = &v->saves.slot_scroll; count = v->saves.slot_count; rows = 5; break;
+    case OV_LIST_SAVE_BACKUPS: sel = &v->saves.backup_sel; scroll = &v->saves.backup_scroll; count = v->saves.backup_count; rows = 5; break;
+    case OV_LIST_SAVE_FOUND:  sel = &v->saves.found_sel; scroll = &v->saves.found_scroll; count = v->saves.found_count; rows = 5; break;
+    case OV_LIST_COVER:       sel = &v->cover.sel; scroll = &v->cover.scroll; count = v->cover.count; rows = 6; break;
+    case OV_LIST_MOD_PICK:    sel = &v->mod_pick_sel; scroll = &v->mod_pick_scroll; count = v->nup.home_count; rows = 7; break;
+    default: return;
+    }
+    if (count <= 0) return;
+    int ns = *sel + steps;
+    if (ns < 0) ns = 0;
+    if (ns >= count) ns = count - 1;
+    *sel = ns;
+    clamp_list(count, sel, scroll, rows);
+}
+
+static void touch_set_subtab(V2State *v, int group, int idx) {
+    switch (group) {
+    case OV_SUB_GAMES:
+        if (v->tab == V2_TAB_NUP && v->modal == V2_MODAL_NONE && idx >= 0 && idx < 3) {
+            v->nup.view_mode = (OvNupView)idx;
+            clamp_list(v->nup.incomplete_count, &v->inc_sel, &v->inc_scroll, 5);
+        }
+        break;
+    case OV_SUB_KAIHEN:
+        if (v->tab == V2_TAB_KAIHEN && v->modal == V2_MODAL_NONE && idx >= 0 && idx < 3) {
+            v->modinst.subview = idx;
+            if (v->modinst.subview == 2 && !v->modinst.scanned) modinst_rescan(v);
+        }
+        break;
+    case OV_SUB_FILES:
+        if (v->tab == V2_TAB_FILES && v->modal == V2_MODAL_NONE) {
+            int want = idx == 0 ? TAB_USER : TAB_SD;
+            if ((int)v->fs.active_tab != want) { v->fs.active_tab = want; refresh_all(v); }
+        }
+        break;
+    case OV_SUB_SAVES:
+        if (v->modal == V2_MODAL_SAVES && idx >= 0 && idx < OV_SAVE_MODE_COUNT) {
+            v->saves.mode = idx;
+            if (v->saves.mode == OV_SAVE_MODE_EVERYWHERE && !v->saves.everywhere_scanned) {
+                saves_run_everywhere_scan(v);
+            }
+        }
+        break;
+    default: break;
+    }
+}
+
+// Called once per main-loop frame, before input is dispatched.
+static void touch_apply(V2State *v, u64 *kdown, u64 *kheld) {
+    bool busy = (v->tab == V2_TAB_USB && v->usb_running && ov_mtp_is_stream_busy());
+    ov_touch_set_blocked(busy);
+    touch_poll_hw();
+    OvTouchOut o;
+    ov_touch_take(&o);
+    if (busy) return;
+
+    *kdown |= touch_keys_to_pad(o.keys);
+
+    if (o.scroll_steps != 0) touch_scroll_list(v, o.scroll_list, o.scroll_steps);
+
+    if (!o.tap) return;
+    if (o.tap_kind == OV_HIT_TAB) {
+        if (v->modal == V2_MODAL_NONE && o.tap_index >= 0 && o.tap_index < V2_TAB_COUNT && o.tap_index != (int)v->tab) {
+            int dir = o.tap_index - (int)v->tab;
+            // switch_tab moves by +/-1; step until the requested tab (guards included).
+            int guard = 0;
+            while ((int)v->tab != o.tap_index && guard++ < V2_TAB_COUNT) {
+                V2Tab before = v->tab;
+                switch_tab(v, dir > 0 ? 1 : -1);
+                if (v->tab == before) break;
+            }
+        }
+    } else if (o.tap_kind == OV_HIT_SUBTAB) {
+        touch_set_subtab(v, o.tap_arg, o.tap_index);
+    } else if (o.tap_kind == OV_HIT_ROW) {
+        touch_select_row(v, o.tap_arg, o.tap_index, kdown, kheld);
     }
 }
 
@@ -395,10 +1019,12 @@ int main(int argc, char *argv[]) {
     rc = framebufferMakeLinear(&fb);
     if (R_FAILED(rc)) { framebufferClose(&fb); return 0; }
     if (!ov_gfx_init()) { framebufferClose(&fb); return 0; }
+    ov_theme_load();
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
+    hidInitializeTouchScreen();
 
     static V2State v;
     memset(&v, 0, sizeof(v));
@@ -406,6 +1032,8 @@ int main(int argc, char *argv[]) {
 
     v.fs.active_tab = TAB_USER;
     ov_fs_init(&v.fs);
+    if (v.fs.user_info.mounted) mkdir("user:/project_spider/mods", 0777);
+    mkdir("sdmc:/switch/ouncevault/mods", 0777);
     // Files tab roots: user:/project_spider and sdmc:/switch
     if (v.fs.user_info.mounted) snprintf(v.fs.cur_path[TAB_USER], OV_MAX_PATH, "%s", OV_SAFE_ZONE_ROOT);
     {
@@ -415,7 +1043,9 @@ int main(int argc, char *argv[]) {
     }
     files_list(&v);
     ov_ss_set_pad(&pad);
+    ov_icons_init();
     ov_nup_init(&v.nup);
+    ov_nup_scan(&v.nup, v.fs.user_info.mounted);
     ov_apps_scan(&v.apps, v.fs.user_info.mounted);
     v.nextload_supported = envHasNextLoad();
     v.tab = V2_TAB_USB;
@@ -429,10 +1059,23 @@ int main(int argc, char *argv[]) {
         padUpdate(&pad);
         u64 kdown = padGetButtonsDown(&pad);
         u64 kheld = padGetButtons(&pad);
+        touch_apply(&v, &kdown, &kheld);
+
+        theme_hotkey(kdown);
 
         if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
 
-        if (kdown & HidNpadButton_Plus) break;
+        if (kdown & HidNpadButton_Plus) {
+            if (v.tab == V2_TAB_USB && v.usb_running && ov_mtp_is_stream_busy()) {
+                show_toast(&v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
+            } else {
+                break;
+            }
+        }
+
+        // Cover picker: keep the live preview in sync with the selection; free it once closed.
+        if (v.modal == V2_MODAL_COVER) ov_cover_sync_preview(&v.cover);
+        else if (v.cover.preview_rgba || v.cover.preview_idx != -1) ov_cover_free_preview(&v.cover);
 
         // ---- modals ----
         if (v.modal == V2_MODAL_INFO) {
@@ -444,10 +1087,10 @@ int main(int argc, char *argv[]) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
                 if (ov_fs_delete_safe(v.fs.confirm_target_path)) {
-                    show_toast(&v, "Deleted successfully", ov_rgb(16, 185, 129));
+                    show_toast(&v, "Deleted successfully", ov_rgb(0x7A, 0xC2, 0x83));
                     refresh_all(&v);
                 } else {
-                    show_toast(&v, "Delete blocked or failed!", ov_rgb(244, 63, 94));
+                    show_toast(&v, "Delete blocked or failed!", ov_rgb(0xD9, 0x6B, 0x6B));
                 }
                 v.modal = V2_MODAL_NONE;
             }
@@ -467,9 +1110,226 @@ int main(int argc, char *argv[]) {
 
         if (v.modal == V2_MODAL_CONFIRM_NUP_INSTALL) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
-            else if (kdown & HidNpadButton_A) {
+            else if (kdown & HidNpadButton_X) {
+                v.pending_auto_delete = !v.pending_auto_delete;
+            } else if (v.pending_pf.journal_pending && (kdown & HidNpadButton_Y)) {
                 v.modal = V2_MODAL_NONE;
-                do_nup_install(&v);
+                open_incomplete_view(&v);
+            } else if ((kdown & HidNpadButton_A) && !v.pending_pf.hard_blocked) {
+                v.modal = V2_MODAL_NONE;
+                if (v.pending_is_queue) do_nup_queue_install(&v);
+                else do_nup_install(&v);
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_SAVES) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_L) {
+                v.saves.mode = (v.saves.mode + OV_SAVE_MODE_COUNT - 1) % OV_SAVE_MODE_COUNT;
+                if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && !v.saves.everywhere_scanned) {
+                    saves_run_everywhere_scan(&v);
+                }
+            } else if (kdown & (HidNpadButton_R | HidNpadButton_X)) {
+                v.saves.mode = (v.saves.mode + 1) % OV_SAVE_MODE_COUNT;
+                if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && !v.saves.everywhere_scanned) {
+                    saves_run_everywhere_scan(&v);
+                }
+            } else if (kdown & HidNpadButton_Y) {
+                int prev_mode = v.saves.mode;
+                uint64_t tid = v.saves.app_id;
+                char tname[128];
+                snprintf(tname, sizeof(tname), "%.127s", v.saves.title_name);
+                saves_open_for_home(&v, tid, tname);
+                v.saves.mode = prev_mode;
+                if (prev_mode == OV_SAVE_MODE_EVERYWHERE) {
+                    saves_run_everywhere_scan(&v);
+                }
+                show_toast(&v, "Rescanned saves (SD + NAND + System)", ov_rgb(0x6F, 0xA8, 0x9B));
+            } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                if (v.saves.mode == OV_SAVE_MODE_BACKUP && v.saves.slot_count > 0) {
+                    v.saves.slot_sel = (v.saves.slot_sel + v.saves.slot_count - 1) % v.saves.slot_count;
+                    clamp_list(v.saves.slot_count, &v.saves.slot_sel, &v.saves.slot_scroll, 5);
+                } else if (v.saves.mode == OV_SAVE_MODE_RESTORE && v.saves.backup_count > 0) {
+                    v.saves.backup_sel = (v.saves.backup_sel + v.saves.backup_count - 1) % v.saves.backup_count;
+                    clamp_list(v.saves.backup_count, &v.saves.backup_sel, &v.saves.backup_scroll, 5);
+                } else if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && v.saves.found_count > 0) {
+                    v.saves.found_sel = (v.saves.found_sel + v.saves.found_count - 1) % v.saves.found_count;
+                    clamp_list(v.saves.found_count, &v.saves.found_sel, &v.saves.found_scroll, 5);
+                }
+            } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                if (v.saves.mode == OV_SAVE_MODE_BACKUP && v.saves.slot_count > 0) {
+                    v.saves.slot_sel = (v.saves.slot_sel + 1) % v.saves.slot_count;
+                    clamp_list(v.saves.slot_count, &v.saves.slot_sel, &v.saves.slot_scroll, 5);
+                } else if (v.saves.mode == OV_SAVE_MODE_RESTORE && v.saves.backup_count > 0) {
+                    v.saves.backup_sel = (v.saves.backup_sel + 1) % v.saves.backup_count;
+                    clamp_list(v.saves.backup_count, &v.saves.backup_sel, &v.saves.backup_scroll, 5);
+                } else if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && v.saves.found_count > 0) {
+                    v.saves.found_sel = (v.saves.found_sel + 1) % v.saves.found_count;
+                    clamp_list(v.saves.found_count, &v.saves.found_sel, &v.saves.found_scroll, 5);
+                }
+            } else if (kdown & HidNpadButton_A) {
+                char smsg[256] = "";
+                bool ok = false;
+                if (v.saves.mode == OV_SAVE_MODE_BACKUP && v.saves.slot_count > 0) {
+                    ok = ov_saves_backup(&v.saves, v.saves.slot_sel, smsg, sizeof(smsg));
+                } else if (v.saves.mode == OV_SAVE_MODE_RESTORE && v.saves.backup_count > 0) {
+                    ok = ov_saves_restore_entry(&v.saves, &v.saves.backups[v.saves.backup_sel], smsg, sizeof(smsg));
+                } else if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && v.saves.found_count > 0) {
+                    ok = ov_saves_restore_entry(&v.saves, &v.saves.found[v.saves.found_sel], smsg, sizeof(smsg));
+                } else {
+                    snprintf(smsg, sizeof(smsg), "Nothing selected.");
+                }
+                v.saves.last_ok = ok;
+                snprintf(v.saves.last_msg, sizeof(v.saves.last_msg), "%.255s", smsg);
+                ov_fs_refresh_space(&v.fs);
+                show_toast(&v, smsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            } else if (kdown & HidNpadButton_ZR) {
+                const OvSaveFound *ent = NULL;
+                if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && v.saves.found_count > 0) {
+                    ent = &v.saves.found[v.saves.found_sel];
+                } else if (v.saves.mode == OV_SAVE_MODE_RESTORE && v.saves.backup_count > 0) {
+                    ent = &v.saves.backups[v.saves.backup_sel];
+                }
+                if (ent) {
+                    char smsg[256] = "";
+                    bool ok = ov_saves_copy_to_nand(&v.saves, ent, smsg, sizeof(smsg));
+                    v.saves.last_ok = ok;
+                    snprintf(v.saves.last_msg, sizeof(v.saves.last_msg), "%.255s", smsg);
+                    ov_fs_refresh_space(&v.fs);
+                    show_toast(&v, smsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                }
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_COVER) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                if (v.cover.count > 0) {
+                    v.cover.sel = (v.cover.sel + v.cover.count - 1) % v.cover.count;
+                    clamp_list(v.cover.count, &v.cover.sel, &v.cover.scroll, 6);
+                }
+            } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                if (v.cover.count > 0) {
+                    v.cover.sel = (v.cover.sel + 1) % v.cover.count;
+                    clamp_list(v.cover.count, &v.cover.sel, &v.cover.scroll, 6);
+                }
+            } else if (kdown & HidNpadButton_Y) {
+                uint64_t aid = v.cover.app_id;
+                char tname[128];
+                snprintf(tname, sizeof(tname), "%.127s", v.cover.title_name);
+                ov_cover_scan(&v.cover, aid, tname, v.fs.user_info.mounted);
+                show_toast(&v, "Rescanned cover folders", ov_rgb(0x6F, 0xA8, 0x9B));
+            } else if ((kdown & HidNpadButton_A) && v.cover.count > 0 && v.nup.keys_present) {
+                v.prog_done = 0; v.prog_total = 100; v.prog_pct = 35;
+                v.prog_cancel = false; v.prog_cancellable = false;
+                snprintf(v.prog_title, sizeof(v.prog_title), "Applying Custom Cover to HOME");
+                snprintf(v.prog_file, sizeof(v.prog_file), "%.255s", v.cover.items[v.cover.sel].name);
+                snprintf(v.prog_stage, sizeof(v.prog_stage), "Resizing to 256x256 JPEG & rebuilding Control NCA...");
+                v.modal = V2_MODAL_PROGRESS;
+                render_frame();
+                char cmsg[256] = "";
+                bool ok = ov_cover_apply(&v.cover, v.cover.sel, v.nup.keys_path, cmsg, sizeof(cmsg));
+                if (ok) {
+                    ov_icons_invalidate_all();
+                    ov_nup_scan(&v.nup, v.fs.user_info.mounted);
+                }
+                v.modal = V2_MODAL_COVER;
+                show_toast(&v, cmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            } else if ((kdown & HidNpadButton_X) && v.cover.has_backup && v.nup.keys_present) {
+                v.prog_done = 0; v.prog_total = 100; v.prog_pct = 50;
+                v.prog_cancel = false; v.prog_cancellable = false;
+                snprintf(v.prog_title, sizeof(v.prog_title), "Restoring Original Cover");
+                snprintf(v.prog_file, sizeof(v.prog_file), "%.127s", v.cover.title_name);
+                snprintf(v.prog_stage, sizeof(v.prog_stage), "Restoring backed-up Control NCA & refreshing HOME...");
+                v.modal = V2_MODAL_PROGRESS;
+                render_frame();
+                char cmsg[256] = "";
+                bool ok = ov_cover_restore(&v.cover, v.nup.keys_path, cmsg, sizeof(cmsg));
+                if (ok) {
+                    ov_icons_invalidate_all();
+                    ov_nup_scan(&v.nup, v.fs.user_info.mounted);
+                }
+                v.modal = V2_MODAL_COVER;
+                show_toast(&v, cmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_MOD_CONFIRM) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_X) {
+                mod_open_picker(&v);
+            } else if (kdown & HidNpadButton_A) {
+                mod_do_install(&v);
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_MOD_PICK) {
+            int pd = 0;
+            if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) pd = -1;
+            else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) pd = 1;
+            if (pd && v.nup.home_count > 0) {
+                v.mod_pick_sel = (v.mod_pick_sel + pd + v.nup.home_count) % v.nup.home_count;
+                clamp_list(v.nup.home_count, &v.mod_pick_sel, &v.mod_pick_scroll, 7);
+            } else if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if ((kdown & HidNpadButton_A) && v.nup.home_count > 0 && v.mod_pick_sel < v.nup.home_count) {
+                snprintf(v.mod_target_tid, sizeof(v.mod_target_tid), "%016llX",
+                         (unsigned long long)v.nup.home[v.mod_pick_sel].app_id);
+                snprintf(v.mod_target_name, sizeof(v.mod_target_name), "%.127s", v.nup.home[v.mod_pick_sel].name);
+                v.modal = V2_MODAL_MOD_CONFIRM;
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_MOD_POST) {
+            if (kdown & (HidNpadButton_A | HidNpadButton_B)) {
+                v.modal = V2_MODAL_NONE;
+                modinst_rescan(&v);
+            } else if ((kdown & HidNpadButton_Y) && v.mod_last_source_exists) {
+                char dmsg[200] = "";
+                bool ok = ov_modinst_delete_source(&v.mod_last_installed, dmsg, sizeof(dmsg));
+                v.modal = V2_MODAL_NONE;
+                modinst_rescan(&v);
+                ov_fs_refresh_space(&v.fs);
+                show_toast(&v, dmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_CONFIRM_MOD_UNINSTALL) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_A) {
+                char umsg[300] = "";
+                bool ok = false;
+                if (v.kaihen.mod_sel >= 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
+                    char tid[20];
+                    snprintf(tid, sizeof(tid), "%s", v.kaihen.mods[v.kaihen.mod_sel].tid_hex);
+                    ok = ov_modinst_uninstall_tid(tid, umsg, sizeof(umsg));
+                }
+                v.modal = V2_MODAL_NONE;
+                ov_kaihen_scan(&v.kaihen, &v.nup);
+                ov_fs_refresh_space(&v.fs);
+                show_toast(&v, umsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_CONFIRM_KAIHEN_CRIT) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_A) {
+                char kmsg[256] = "";
+                bool ok = ov_kaihen_toggle_plugin(&v.kaihen, v.pending_kh_plugin_idx, kmsg, sizeof(kmsg));
+                v.modal = V2_MODAL_NONE;
+                show_toast(&v, kmsg, ok ? ov_rgb(0xD9, 0xB4, 0x5A) : ov_rgb(0xD9, 0x6B, 0x6B));
             }
             render_frame();
             continue;
@@ -480,12 +1340,12 @@ int main(int argc, char *argv[]) {
             } else if (kdown & HidNpadButton_Y) {
                 char derr[160] = "";
                 if (ov_nup_delete_source(v.pending_nup_path, derr, sizeof(derr))) {
-                    show_toast(&v, "Source .nup deleted - NAND space freed!", ov_rgb(16, 185, 129));
+                    show_toast(&v, "Source dump deleted - NAND space freed!", ov_rgb(0x7A, 0xC2, 0x83));
                     ov_fs_refresh_space(&v.fs);
                     ov_nup_scan(&v.nup, v.fs.user_info.mounted);
                     clamp_list(v.nup.count, &v.nup_sel, &v.nup_scroll, 6);
                 } else {
-                    show_toast(&v, derr[0] ? derr : "Delete failed", ov_rgb(244, 63, 94));
+                    show_toast(&v, derr[0] ? derr : "Delete failed", ov_rgb(0xD9, 0x6B, 0x6B));
                 }
                 v.modal = V2_MODAL_NONE;
             }
@@ -495,13 +1355,70 @@ int main(int argc, char *argv[]) {
         if (v.modal == V2_MODAL_CONFIRM_HOME_REMOVE) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
+                int ridx = (v.pending_remove_home_idx >= 0 && v.pending_remove_home_idx < v.nup.home_count)
+                               ? v.pending_remove_home_idx : v.home_sel;
                 char rmsg[320] = "";
-                bool ok = ov_nup_home_remove(&v.nup, v.home_sel, rmsg, sizeof(rmsg));
+                bool ok = ov_nup_home_remove(&v.nup, ridx, rmsg, sizeof(rmsg));
                 v.modal = V2_MODAL_NONE;
+                v.pending_remove_home_idx = -1;
                 ov_fs_refresh_space(&v.fs);
                 ov_nup_scan(&v.nup, v.fs.user_info.mounted);
                 clamp_list(v.nup.home_count, &v.home_sel, &v.home_scroll, 6);
-                show_toast(&v, rmsg, ok ? ov_rgb(16, 185, 129) : ov_rgb(244, 63, 94));
+                clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
+                show_toast(&v, rmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_BLACKLIST) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if ((kdown & HidNpadButton_A) && v.bl_status.sysdata_ok && v.bl_status.bcat_save_found) {
+                char bmsg[320] = "";
+                bool ok = ov_blacklist_clear(bmsg, sizeof(bmsg));
+                v.modal = V2_MODAL_NONE;
+                if (ok) {
+                    show_toast(&v, "FunctionBlackList cleared! Reboot Switch 2 once to apply.", ov_rgb(0x7A, 0xC2, 0x83));
+                } else {
+                    info_reset(&v, "FunctionBlackList patch failed", true);
+                    info_add(&v, "%.175s", bmsg[0] ? bmsg : "Check Log tab for details.");
+                    v.modal = V2_MODAL_INFO;
+                }
+            } else if ((kdown & HidNpadButton_X) && v.bl_status.backup_exists && v.bl_status.bcat_save_found) {
+                char bmsg[320] = "";
+                bool ok = ov_blacklist_restore(bmsg, sizeof(bmsg));
+                v.modal = V2_MODAL_NONE;
+                if (ok) {
+                    show_toast(&v, "FunctionBlackList backup restored! Reboot Switch 2 once to apply.", ov_rgb(0x7A, 0xC2, 0x83));
+                } else {
+                    info_reset(&v, "FunctionBlackList restore failed", true);
+                    info_add(&v, "%.175s", bmsg[0] ? bmsg : "Check Log tab for details.");
+                    v.modal = V2_MODAL_INFO;
+                }
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_CONFIRM_FWD_INSTALL) {
+            const OvDonor *dn = (v.fwd.donor_count > 0 && v.fwd.donor_sel >= 0 && v.fwd.donor_sel < v.fwd.donor_count)
+                                    ? &v.fwd.donors[v.fwd.donor_sel] : NULL;
+            bool hard_block = (!v.pending_fwd_app.valid_nro || v.pending_fwd_app.has_spaces || !dn || !dn->sw2);
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_X) {
+                v.pending_fwd_opts.no_user_select = !v.pending_fwd_opts.no_user_select;
+            } else if (kdown & HidNpadButton_L) {
+                v.pending_fwd_opts.return_to_menu = !v.pending_fwd_opts.return_to_menu;
+            } else if (kdown & HidNpadButton_Y) {
+                v.pending_fwd_salt++;
+                v.pending_fwd_opts.title_id = ov_fwd_compute_tid(dn, v.pending_fwd_app.sd_path, v.pending_fwd_salt);
+            } else if ((kdown & HidNpadButton_R) && v.fwd.donor_count > 1) {
+                v.fwd.donor_sel = (v.fwd.donor_sel + 1) % v.fwd.donor_count;
+                const OvDonor *ndn = &v.fwd.donors[v.fwd.donor_sel];
+                v.pending_fwd_opts.title_id = ov_fwd_compute_tid(ndn, v.pending_fwd_app.sd_path, v.pending_fwd_salt);
+            } else if ((kdown & HidNpadButton_A) && !hard_block) {
+                v.modal = V2_MODAL_NONE;
+                do_fwd_install(&v);
             }
             render_frame();
             continue;
@@ -527,19 +1444,39 @@ int main(int argc, char *argv[]) {
         }
         if (step) {
             if (v.tab == V2_TAB_NUP) {
-                if (!v.nup.view_home && v.nup.count > 0) {
+                if (v.nup.view_mode == OV_NUP_VIEW_DUMPS && v.nup.count > 0) {
                     v.nup_sel = (v.nup_sel + cur_dir + v.nup.count) % v.nup.count;
                     clamp_list(v.nup.count, &v.nup_sel, &v.nup_scroll, 6);
-                } else if (v.nup.view_home && v.nup.home_count > 0) {
+                } else if (v.nup.view_mode == OV_NUP_VIEW_HOME && v.nup.home_count > 0) {
                     v.home_sel = (v.home_sel + cur_dir + v.nup.home_count) % v.nup.home_count;
                     clamp_list(v.nup.home_count, &v.home_sel, &v.home_scroll, 6);
+                } else if (v.nup.view_mode == OV_NUP_VIEW_INCOMPLETE && v.nup.incomplete_count > 0) {
+                    v.inc_sel = (v.inc_sel + cur_dir + v.nup.incomplete_count) % v.nup.incomplete_count;
+                    clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
                 }
+            } else if (v.tab == V2_TAB_LOG) {
+                int nl = count_log_lines();
+                int max_sc = nl > 19 ? nl - 19 : 0;
+                v.log_scroll += cur_dir;
+                if (v.log_scroll < 0) v.log_scroll = 0;
+                if (v.log_scroll > max_sc) v.log_scroll = max_sc;
             } else if (v.tab == V2_TAB_LAUNCHER && v.apps.count > 0) {
                 v.app_sel = (v.app_sel + cur_dir + v.apps.count) % v.apps.count;
                 clamp_list(v.apps.count, &v.app_sel, &v.app_scroll, 8);
             } else if (v.tab == V2_TAB_FORWARDERS && v.fwd.count > 0) {
                 v.fwd_sel = (v.fwd_sel + cur_dir + v.fwd.count) % v.fwd.count;
-                clamp_list(v.fwd.count, &v.fwd_sel, &v.fwd_scroll, 8);
+                clamp_list(v.fwd.count, &v.fwd_sel, &v.fwd_scroll, 7);
+            } else if (v.tab == V2_TAB_KAIHEN) {
+                if (v.modinst.subview == 0 && v.kaihen.plugin_count > 0) {
+                    v.kaihen.plugin_sel = (v.kaihen.plugin_sel + cur_dir + v.kaihen.plugin_count) % v.kaihen.plugin_count;
+                    clamp_list(v.kaihen.plugin_count, &v.kaihen.plugin_sel, &v.kaihen.plugin_scroll, 7);
+                } else if (v.modinst.subview == 1 && v.kaihen.mod_count > 0) {
+                    v.kaihen.mod_sel = (v.kaihen.mod_sel + cur_dir + v.kaihen.mod_count) % v.kaihen.mod_count;
+                    clamp_list(v.kaihen.mod_count, &v.kaihen.mod_sel, &v.kaihen.mod_scroll, 7);
+                } else if (v.modinst.subview == 2 && v.modinst.count > 0) {
+                    v.modinst.sel = (v.modinst.sel + cur_dir + v.modinst.count) % v.modinst.count;
+                    clamp_list(v.modinst.count, &v.modinst.sel, &v.modinst.scroll, 7);
+                }
             } else if (v.tab == V2_TAB_FILES && v.fs.entry_count > 0) {
                 v.fs.selected = (v.fs.selected + cur_dir + v.fs.entry_count) % v.fs.entry_count;
                 clamp_list(v.fs.entry_count, &v.fs.selected, &v.fs.scroll_offset, 8);
@@ -551,38 +1488,75 @@ int main(int argc, char *argv[]) {
             if ((kdown & HidNpadButton_X) && !v.usb_running) usb_start(&v);
         } else if (v.tab == V2_TAB_NUP) {
             if (kdown & HidNpadButton_X) {
-                v.nup.view_home = !v.nup.view_home;
-            } else if (kdown & HidNpadButton_ZL) {
-                char pmsg[240] = "";
-                bool ok = ov_nup_deploy_plugin(&v.nup, pmsg, sizeof(pmsg));
-                info_reset(&v, ok ? "kaiHEN sig plugin (v1.13.0)" : "Plugin deploy failed", !ok);
-                info_add(&v, "%.175s", pmsg);
-                v.modal = V2_MODAL_INFO;
-            } else if (!v.nup.view_home) {
-                if ((kdown & HidNpadButton_A) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
-                    const OvNupItem *it = &v.nup.items[v.nup_sel];
-                    if (!it->valid) {
-                        info_reset(&v, "Invalid .nup file", true);
-                        info_add(&v, "%.175s", it->note[0] ? it->note : "Could not parse .nup header.");
-                        info_add(&v, "%.175s", it->path);
-                        v.modal = V2_MODAL_INFO;
+                v.nup.view_mode = (OvNupView)(((int)v.nup.view_mode + 1) % 3);
+                clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
+            } else if (v.nup.view_mode == OV_NUP_VIEW_DUMPS) {
+                if (kdown & HidNpadButton_ZL) {
+                    char pmsg[240] = "";
+                    bool ok = ov_nup_deploy_plugin(&v.nup, pmsg, sizeof(pmsg));
+                    info_reset(&v, ok ? "kaiHEN sig plugin (v1.13.0)" : "Plugin deploy failed", !ok);
+                    info_add(&v, "%.175s", pmsg);
+                    v.modal = V2_MODAL_INFO;
+                } else if ((kdown & HidNpadButton_ZR) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
+                    OvNupItem *it = &v.nup.items[v.nup_sel];
+                    if (!it->valid || it->keys_missing) {
+                        show_toast(&v, "Cannot queue invalid or key-locked dump", ov_rgb(0xD9, 0x6B, 0x6B));
                     } else {
+                        it->queued = !it->queued;
+                        char qmsg[96];
+                        snprintf(qmsg, sizeof(qmsg), "%s (%d queued)",
+                                 it->queued ? "Added to install queue" : "Removed from queue",
+                                 count_queued_dumps(&v.nup));
+                        show_toast(&v, qmsg, ov_rgb(0x6F, 0xA8, 0x9B));
+                    }
+                } else if ((kdown & HidNpadButton_A) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
+                    if (count_queued_dumps(&v.nup) > 0) {
+                        prepare_nup_queue_confirm(&v);
+                    } else {
+                        const OvNupItem *it = &v.nup.items[v.nup_sel];
                         prepare_nup_confirm_from_item(&v, it);
                     }
                 } else if (kdown & HidNpadButton_Y) {
+                    ov_icons_invalidate_all();
                     ov_fs_refresh_space(&v.fs);
                     ov_nup_scan(&v.nup, v.fs.user_info.mounted);
                     clamp_list(v.nup.count, &v.nup_sel, &v.nup_scroll, 6);
-                    show_toast(&v, "Rescanned NAND user:/project_spider/", ov_rgb(56, 189, 248));
+                    clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
+                    show_toast(&v, "Rescanned NAND user:/project_spider/", ov_rgb(0x6F, 0xA8, 0x9B));
                 }
-            } else {
+            } else if (v.nup.view_mode == OV_NUP_VIEW_HOME) {
                 if ((kdown & HidNpadButton_A) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
                     char rmsg[320] = "";
                     bool ok = ov_nup_home_repair(&v.nup, v.home_sel, rmsg, sizeof(rmsg));
                     ov_nup_scan(&v.nup, v.fs.user_info.mounted);
-                    show_toast(&v, rmsg, ok ? ov_rgb(16, 185, 129) : ov_rgb(244, 63, 94));
+                    show_toast(&v, rmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                } else if ((kdown & HidNpadButton_B) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
+                    const OvHomeTitle *ht = &v.nup.home[v.home_sel];
+                    ov_cover_scan(&v.cover, ht->app_id, ht->name, v.fs.user_info.mounted);
+                    v.modal = V2_MODAL_COVER;
+                } else if ((kdown & HidNpadButton_ZR) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
+                    const OvHomeTitle *ht = &v.nup.home[v.home_sel];
+                    saves_open_for_home(&v, ht->app_id, ht->name);
+                    v.modal = V2_MODAL_SAVES;
                 } else if ((kdown & HidNpadButton_Y) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
+                    v.pending_remove_home_idx = v.home_sel;
                     v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                } else if (kdown & HidNpadButton_ZL) {
+                    ov_blacklist_probe(&v.bl_status);
+                    v.modal = V2_MODAL_BLACKLIST;
+                }
+            } else {
+                // OV_NUP_VIEW_INCOMPLETE: clean up interrupted installs or clear pending journal
+                if ((kdown & HidNpadButton_ZL) && v.nup.journal_pending) {
+                    char jmsg[240] = "";
+                    bool ok = ov_nup_clear_journal(&v.nup, jmsg, sizeof(jmsg));
+                    show_toast(&v, jmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                } else if ((kdown & (HidNpadButton_A | HidNpadButton_Y)) && v.nup.incomplete_count > 0) {
+                    int hidx = find_incomplete_home_idx(&v.nup, v.inc_sel);
+                    if (hidx >= 0) {
+                        v.pending_remove_home_idx = hidx;
+                        v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                    }
                 }
             }
         } else if (v.tab == V2_TAB_LAUNCHER) {
@@ -590,28 +1564,110 @@ int main(int argc, char *argv[]) {
             if (kdown & HidNpadButton_X) {
                 ov_apps_scan(&v.apps, v.fs.user_info.mounted);
                 clamp_list(v.apps.count, &v.app_sel, &v.app_scroll, 8);
-                show_toast(&v, "Rescanned " OV_APPS_DIR, ov_rgb(56, 189, 248));
+                show_toast(&v, "Rescanned " OV_APPS_DIR, ov_rgb(0x6F, 0xA8, 0x9B));
             }
         } else if (v.tab == V2_TAB_FORWARDERS) {
-            if ((kdown & HidNpadButton_A) && v.fwd.count > 0) do_build(&v);
-            if ((kdown & HidNpadButton_Y) && v.fwd.donor_count > 1) {
+            if ((kdown & HidNpadButton_A) && v.fwd.count > 0 && v.fwd_sel < v.fwd.count) {
+                prepare_fwd_confirm(&v, &v.fwd.apps[v.fwd_sel]);
+            } else if ((kdown & HidNpadButton_X) && v.fwd.donor_count > 1) {
                 v.fwd.donor_sel = (v.fwd.donor_sel + 1) % v.fwd.donor_count;
-            }
-            if (kdown & HidNpadButton_X) {
+                char dmsg[140];
+                snprintf(dmsg, sizeof(dmsg), "Donor: %s (%016llX)",
+                         v.fwd.donors[v.fwd.donor_sel].label,
+                         (unsigned long long)v.fwd.donors[v.fwd.donor_sel].host_pid);
+                show_toast(&v, dmsg, ov_rgb(0x6F, 0xA8, 0x9B));
+            } else if (kdown & HidNpadButton_Y) {
+                v.prog_done = 0; v.prog_total = 100; v.prog_pct = 25;
+                v.prog_cancel = false; v.prog_cancellable = false;
+                snprintf(v.prog_title, sizeof(v.prog_title), "Rescanning & Harvesting SW2 Donors");
+                snprintf(v.prog_file, sizeof(v.prog_file), "sdmc:/switch/ + console titles");
+                snprintf(v.prog_stage, sizeof(v.prog_stage), "Checking installed Switch 2 titles for RSA-3072 donor...");
+                v.modal = V2_MODAL_PROGRESS;
+                render_frame();
+                int got = ov_fwd_harvest_console_donors(3);
+                v.prog_pct = 75;
+                snprintf(v.prog_stage, sizeof(v.prog_stage), "Scanning SD homebrew .nro files...");
+                render_frame();
                 ov_fwd_scan(&v.fwd);
-                clamp_list(v.fwd.count, &v.fwd_sel, &v.fwd_scroll, 8);
-                show_toast(&v, "Rescanned sdmc:/switch/", ov_rgb(56, 189, 248));
+                v.fwd.harvested_count = got;
+                v.modal = V2_MODAL_NONE;
+                clamp_list(v.fwd.count, &v.fwd_sel, &v.fwd_scroll, 7);
+                char rmsg[140];
+                snprintf(rmsg, sizeof(rmsg), "Found %d .nro app(s), %d donor(s)%s",
+                         v.fwd.count, v.fwd.donor_count, got > 0 ? " (harvested!)" : "");
+                show_toast(&v, rmsg, ov_rgb(0x7A, 0xC2, 0x83));
+            }
+        } else if (v.tab == V2_TAB_KAIHEN) {
+            bool next_view = (kdown & (HidNpadButton_ZR)) || ((kdown & HidNpadButton_X) && v.modinst.subview != 1);
+            bool prev_view = (kdown & HidNpadButton_ZL);
+            if (next_view || prev_view) {
+                v.modinst.subview = (v.modinst.subview + (prev_view ? 2 : 1)) % 3;
+                if (v.modinst.subview == 2 && !v.modinst.scanned) modinst_rescan(&v);
+            } else if (kdown & HidNpadButton_Y) {
+                ov_kaihen_scan(&v.kaihen, &v.nup);
+                modinst_rescan(&v);
+                show_toast(&v, v.modinst.subview == 2 ? "Rescanned mod drop folders" : "Rescanned kaiHEN plugins & LayeredFS mods",
+                           ov_rgb(0x6F, 0xA8, 0x9B));
+            } else if ((kdown & HidNpadButton_X) && v.modinst.subview == 1) {
+                if (v.kaihen.mod_count > 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
+                    const OvKhMod *km = &v.kaihen.mods[v.kaihen.mod_sel];
+                    if (ov_modinst_manifest_count(km->tid_hex) > 0) {
+                        v.modal = V2_MODAL_CONFIRM_MOD_UNINSTALL;
+                    } else {
+                        show_toast(&v, "No OunceVault install record for this title (nothing to uninstall safely)",
+                                   ov_rgb(0xD9, 0xB4, 0x5A));
+                    }
+                }
+            } else if (kdown & HidNpadButton_A) {
+                if (v.modinst.subview == 0 && v.kaihen.plugin_count > 0 && v.kaihen.plugin_sel < v.kaihen.plugin_count) {
+                    const OvKhPlugin *pl = &v.kaihen.plugins[v.kaihen.plugin_sel];
+                    if (pl->is_critical && pl->boot_enabled) {
+                        v.pending_kh_plugin_idx = v.kaihen.plugin_sel;
+                        v.modal = V2_MODAL_CONFIRM_KAIHEN_CRIT;
+                    } else {
+                        char kmsg[256] = "";
+                        bool ok = ov_kaihen_toggle_plugin(&v.kaihen, v.kaihen.plugin_sel, kmsg, sizeof(kmsg));
+                        show_toast(&v, kmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                    }
+                } else if (v.modinst.subview == 1 && v.kaihen.mod_count > 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
+                    char kmsg[256] = "";
+                    bool ok = ov_kaihen_toggle_mod(&v.kaihen, v.kaihen.mod_sel, kmsg, sizeof(kmsg));
+                    show_toast(&v, kmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                } else if (v.modinst.subview == 2 && v.modinst.count > 0 && v.modinst.sel < v.modinst.count) {
+                    const OvStagedMod *sm = &v.modinst.items[v.modinst.sel];
+                    if (!sm->valid) {
+                        show_toast(&v, sm->note[0] ? sm->note : "Not a recognised LayeredFS mod", ov_rgb(0xD9, 0x6B, 0x6B));
+                    } else if (sm->needs_game_pick) {
+                        v.mod_target_tid[0] = 0;
+                        mod_open_picker(&v);
+                    } else {
+                        snprintf(v.mod_target_tid, sizeof(v.mod_target_tid), "%s", sm->tid_hex);
+                        mod_lookup_name(&v, v.mod_target_tid);
+                        v.modal = V2_MODAL_MOD_CONFIRM;
+                    }
+                }
             }
         } else if (v.tab == V2_TAB_FILES) {
             files_action(&v, kdown);
             clamp_list(v.fs.entry_count, &v.fs.selected, &v.fs.scroll_offset, 8);
+        } else if (v.tab == V2_TAB_LOG) {
+            if (kdown & HidNpadButton_X) {
+                char spath[220] = "", smsg[260] = "";
+                bool ok = ov_nup_save_log(spath, sizeof(spath), smsg, sizeof(smsg));
+                show_toast(&v, smsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+            } else if (kdown & HidNpadButton_Y) {
+                open_incomplete_view(&v);
+            }
         }
 
+        pump_visible_icons(&v);
         render_frame();
     }
 
     usb_stop(&v);
     ov_mtp_stop(&v.fs);
+    ov_cover_free_preview(&v.cover);
+    ov_icons_shutdown();
     ov_nup_exit();
     ov_fs_exit(&v.fs);
     ov_gfx_shutdown();

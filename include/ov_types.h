@@ -56,6 +56,8 @@ typedef struct {
     bool     active;
     bool     session_open;
     bool     transferring;
+    bool     stream_finalizing;
+    bool     stream_done_ok;
     bool     has_error;
     bool     user_exposed;
     bool     sd_exposed;

@@ -18,6 +18,9 @@ void ov_mtp_stop(AppState *st);
 // Copies thread-safe snapshot of live MTP status/transfer progress into st->mtp.
 void ov_mtp_sync_ui(AppState *st);
 
+// Returns true while a Direct NUP Install stream is receiving or finalizing to HOME.
+bool ov_mtp_is_stream_busy(void);
+
 #ifdef __cplusplus
 }
 #endif
