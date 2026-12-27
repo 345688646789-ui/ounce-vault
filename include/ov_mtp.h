@@ -1,0 +1,23 @@
+#pragma once
+#include "ov_types.h"
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Starts native USB MTP Responder (OpenMTP / libmtp compatible, VID 0x057E, PID 0x201D).
+// Exposes ONLY:
+//   1: Project Spider (NAND) -> strictly sandboxed to user:/project_spider/
+//   2: SD Card               -> sdmc:/
+bool ov_mtp_start(AppState *st);
+
+// Stops MTP Responder cleanly, flushes filesystems, and refreshes UI space/listings.
+void ov_mtp_stop(AppState *st);
+
+// Copies thread-safe snapshot of live MTP status/transfer progress into st->mtp.
+void ov_mtp_sync_ui(AppState *st);
+
+#ifdef __cplusplus
+}
+#endif

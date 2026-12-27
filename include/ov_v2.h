@@ -1,0 +1,74 @@
+#pragma once
+#include "ov_apps.h"
+#include "ov_fwd.h"
+#include "ov_nup.h"
+#include "ov_types.h"
+
+typedef enum {
+    V2_TAB_USB = 0,
+    V2_TAB_NUP,
+    V2_TAB_LAUNCHER,
+    V2_TAB_FORWARDERS,
+    V2_TAB_FILES,
+    V2_TAB_COUNT,
+} V2Tab;
+
+typedef enum {
+    V2_MODAL_NONE = 0,
+    V2_MODAL_PROGRESS,
+    V2_MODAL_CONFIRM_DELETE,
+    V2_MODAL_CONFIRM_LAUNCH,
+    V2_MODAL_CONFIRM_NUP_INSTALL,
+    V2_MODAL_POST_NUP_INSTALL,
+    V2_MODAL_CONFIRM_HOME_REMOVE,
+    V2_MODAL_INFO,
+} V2Modal;
+
+typedef struct {
+    V2Tab      tab;
+    AppState   fs;
+    OvAppList  apps;
+    OvFwdState fwd;
+    OvNupState nup;
+
+    int  app_sel, app_scroll;
+    int  fwd_sel, fwd_scroll;
+    int  nup_sel, nup_scroll;
+    int  home_sel, home_scroll;
+
+    bool usb_running;
+    bool usb_failed;
+    bool nextload_supported;
+
+    V2Modal modal;
+    char     prog_title[96];
+    char     prog_file[256];
+    char     prog_stage[160];
+    uint64_t prog_done;
+    uint64_t prog_total;
+    int      prog_pct;
+    double   prog_speed;
+    bool     prog_cancel;
+
+    // Pending .nup install target (works from both NAND .nup tab and Files tab)
+    char     pending_nup_path[512];
+    char     pending_nup_name[128];
+    uint64_t pending_nup_tid;
+    uint64_t pending_nup_size;
+    uint64_t pending_nup_need;
+    bool     post_nup_need_restart;
+    char     post_nup_msg[400];
+
+    char info_title[96];
+    char info_lines[8][180];
+    int  info_count;
+    bool info_bad;
+
+    char fwd_last[256];
+    bool fwd_last_ok;
+
+    ToastState toast;
+    uint32_t   frame_counter;
+} V2State;
+
+void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v);
