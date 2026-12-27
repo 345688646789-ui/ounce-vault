@@ -1598,6 +1598,13 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
         goto done;
     }
 
+    // Direct USB-C streaming writes the RomFS straight into the NAND HOME placeholder
+    // (convert_run_stream(..., direct_home = true) -> home_prebuild_write). Nothing of the
+    // game data is staged on the SD card, so the SD check must only cover the small ExeFS /
+    // control files, exactly as nup_home_install() does for a .nup already on the card.
+    // convert_plan_stream() leaves plan.direct false, and checking before setting it made
+    // convert_blocker() demand the whole RomFS on SD.
+    plan.direct = true;
     const char *why = convert_blocker(&lib, &plan, 0, false);
     if (why) {
         snprintf(out_msg, msgn, "%.390s", why);
@@ -1628,7 +1635,6 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", dir);
     snprintf(romfs, sizeof(romfs), "%s/romfs.bin", dir);
 
-    plan.direct = true;
     pb = home_prebuild_start(HOME_NAND, c->program_id, c->romfs_size,
                              home_prebuild_code_room(c->code_image_size), err, sizeof(err));
     if (!pb) {
