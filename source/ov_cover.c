@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 
 #ifdef __SWITCH__
+#include "ov_keyscan.h"
+#include "util.h"
 #include "home.h"
 #include "platform.h"
 #endif
@@ -415,7 +417,9 @@ bool ov_cover_apply(OvCoverState *st, int item_idx, const char *keys_path,
 
     app_log("COVER: encoded %dx%d baseline 4:2:0 JPEG (%zu bytes), updating Control NCA...",
             target_dim, target_dim, jpg_len);
-    int r = home_set_icon(st->app_id, keys_path, jpg, jpg_len, err, sizeof(err));
+    char live_keys[OV_KEYSCAN_PATH_MAX];
+    ov_keyscan_find(live_keys, sizeof(live_keys), SS_ROOT);
+    int r = home_set_icon(st->app_id, live_keys, jpg, jpg_len, err, sizeof(err));
     free(jpg);
 
     st->has_backup = home_has_kept_icon(st->app_id);
@@ -447,7 +451,9 @@ bool ov_cover_restore(OvCoverState *st, const char *keys_path,
     return true;
 #else
     char err[240] = "";
-    int r = home_set_icon(st->app_id, keys_path, NULL, 0, err, sizeof(err));
+    char live_keys[OV_KEYSCAN_PATH_MAX];
+    ov_keyscan_find(live_keys, sizeof(live_keys), SS_ROOT);
+    int r = home_set_icon(st->app_id, live_keys, NULL, 0, err, sizeof(err));
     st->has_backup = home_has_kept_icon(st->app_id);
     if (r < 0) {
         snprintf(out_msg, msgn, "%.235s", err[0] ? err : "Failed to restore original cover.");

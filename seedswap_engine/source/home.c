@@ -126,6 +126,7 @@ typedef struct {
     uint8_t (*console)[24];
     int console_n, console_cap;
     bool *keep;
+    bool stream_mode;
 } Job;
 
 static bool console_room(Job *j, int need) {
@@ -2558,6 +2559,39 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
     if (control & CONTROL_CLIPS) app_log("HOME: %s: control data had video clips off; now on", n.e->name);
     if (control & CONTROL_ACD) app_log("HOME: %s: control data cleared stale ACD/multi-program fields", n.e->name);
     bool signed_by_donor = false;
+    if (j->stream_mode && it->plain && h[0x205] == NCA_PROGRAM && !it->donor_sig && !j->donor.npdm) {
+        uint8_t *npdm = NULL;
+        size_t nn = 0;
+        uint64_t room = 0;
+        char why[300];
+        bool ok_npdm = exefs_npdm(&n, &npdm, &nn, &room);
+        bool own_sig = ok_npdm && npdm_signs_header(npdm, nn, n.header);
+        bool s2 = (it->program_id >> 56) == 0x04;
+        if (ok_npdm && npdm_acid_key_bits(npdm, nn) == 3072) s2 = true;
+        if (!ok_npdm && s2) {
+            free(npdm);
+            deltas_free(&ds);
+            nca_close(&n);
+            snprintf(err, errn, "The game's main.npdm can't be read.");
+            return false;
+        }
+        if (s2 || (ok_npdm && !own_sig)) {
+            it->donor_sig = true;
+            if (!s2) app_log("HOME: %016llx: the dump's signature does not hold", (unsigned long long)it->program_id);
+            if (!find_donor(npdm, nn, room, !s2, &j->donor, why, sizeof(why))) {
+                free(npdm);
+                deltas_free(&ds);
+                nca_close(&n);
+                snprintf(err, errn, "%s", why);
+                return false;
+            }
+            snprintf(j->info.signer, sizeof(j->info.signer), "%s", j->donor.name);
+            app_log("HOME: %016llx starts with the signature of host %016llx (%s)",
+                    (unsigned long long)it->program_id, (unsigned long long)j->donor.id, j->donor.name);
+        }
+        if (!j->device_save && ok_npdm) j->device_save = npdm_wants_device_save(npdm, nn);
+        free(npdm);
+    }
     if (it->plain && h[0x205] == NCA_PROGRAM && j->donor.npdm && it->donor_sig) {
         if (!j->stand_game && exefs_npdm(&n, &j->stand_game, &j->stand_game_n, NULL)) {
             j->stand_slots = nca_module_slots(&n);
@@ -4660,4 +4694,1057 @@ out:
 
 static __attribute__((noinline)) bool upd_install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn) {
     return install_item(j, index, cb, done, stopped, err, errn);
+}
+
+// =========================================================================
+// Direct USB-C Streaming Install for Switch 1 packages (.nsp/.nsz/.xci/.xcz)
+// =========================================================================
+
+#define HOME_STREAM_HEADROOM (128LL << 20)
+#define HOME_STREAM_CTL_PRELOAD_MAX (24u << 20)
+#define HOME_STREAM_PREFIX_SAFE (64u << 20)
+
+static void stream_sort_order(const Job *j, int *order) {
+    for (int i = 0; i < j->item_count; i++) order[i] = i;
+    for (int i = 1; i < j->item_count; i++) {
+        int key = order[i];
+        uint64_t koff = j->items[key].pkg->entries[j->items[key].entry].offset;
+        int k = i - 1;
+        while (k >= 0 && j->items[order[k]].pkg->entries[j->items[order[k]].entry].offset > koff) {
+            order[k + 1] = order[k];
+            k--;
+        }
+        order[k + 1] = key;
+    }
+}
+
+static bool stream_add_meta_into(Job *j, Pkg *p, const PkgMeta *want, Meta *m, char *err, size_t errn) {
+    for (int e = 0; e < p->count; e++) {
+        const PkgEntry *pe = &p->entries[e];
+        if (!pe->nca || pe->content_type != NCA_META) continue;
+        size_t size = 0;
+        uint8_t *c = cnmt_read(p, e, &size);
+        if (!c) continue;
+        if (rd64(c) != want->title_id || c[0xc] != want->type || rd32(c + 8) != want->version) {
+            free(c);
+            continue;
+        }
+        uint8_t id[16];
+        if (strlen(pe->name) < 32 || !unhex(pe->name, id, 16)) {
+            free(c);
+            snprintf(err, errn, "The content list file %s is not named by its ID.", pe->name);
+            return false;
+        }
+        memset(m, 0, sizeof(*m));
+        m->cnmt = c;
+        m->cnmt_size = size;
+        m->version = want->version;
+        wr64(m->key, want->title_id);
+        wr32(m->key + 8, want->version);
+        m->key[12] = want->type;
+        uint16_t ext = rd16(c + 0xe), records = rd16(c + 0x10);
+        if (0x20u + ext + 0x38u * records > size) {
+            free(c);
+            m->cnmt = NULL;
+            snprintf(err, errn, "The content list in %s is cut short.", pe->name);
+            return false;
+        }
+        if ((m->item = add_item(j, p, e, id, err, errn)) < 0) {
+            free(c);
+            m->cnmt = NULL;
+            return false;
+        }
+        for (unsigned r = 0; r < records; r++) {
+            const uint8_t *rec = c + 0x20 + ext + 0x38 * r;
+            if (rec[0x36] == 6) continue;
+            PkgContent pc = {0};
+            memcpy(pc.id, rec + 0x20, 16);
+            int entry = pkg_content_entry(p, &pc);
+            if (entry < 0) {
+                char nm[33];
+                hex(pc.id, 16, nm);
+                snprintf(err, errn, "The dump lacks %s.nca, which its content list names; the dump is incomplete.", nm);
+                free(c);
+                m->cnmt = NULL;
+                return false;
+            }
+            if (add_item(j, p, entry, pc.id, err, errn) < 0) {
+                free(c);
+                m->cnmt = NULL;
+                return false;
+            }
+        }
+        return true;
+    }
+    snprintf(err, errn, "The content list of %016llx cannot be read from the dump.", (unsigned long long)want->title_id);
+    return false;
+}
+
+static bool stream_append_ini_keys(const char *path, const Meta *metas, int count) {
+    if (!metas || count <= 0) return true;
+    char *t = read_text(VFS_SD, path, 128 * 1024);
+    if (!t) return false;
+    size_t cap = strlen(t) + (size_t)count * 48 + 32;
+    char *nt = malloc(cap);
+    if (!nt) { free(t); return false; }
+    strcpy(nt, t);
+    if (nt[0] && nt[strlen(nt) - 1] != '\n') strcat(nt, "\n");
+    for (int i = 0; i < count; i++) {
+        char h[33], line[48];
+        hex(metas[i].key, 16, h);
+        snprintf(line, sizeof(line), "key=%s\n", h);
+        strcat(nt, line);
+    }
+    bool ok = write_text(VFS_SD, path, nt);
+    free(nt);
+    free(t);
+    return ok;
+}
+
+static bool stream_control_is_safe_to_probe(Pkg *p, const PkgMeta *app, const PkgMeta *patch) {
+    const PkgMeta *m = patch ? patch : app;
+    const PkgContent *c = m ? pkg_meta_content(m, CONTENT_CONTROL, 0) : NULL;
+    if (!c && patch) c = pkg_meta_content(app, CONTENT_CONTROL, 0);
+    if (!c) return false;
+    int entry = pkg_content_entry(p, c);
+    if (entry < 0) return false;
+    const PkgEntry *e = &p->entries[entry];
+    return e->size <= HOME_STREAM_CTL_PRELOAD_MAX || (e->offset + e->size <= HOME_STREAM_PREFIX_SAFE);
+}
+
+static bool stream_install_base_pkg(Pkg *pkg, const char *name, const HomeTarget *t,
+                                    void (*on_prepared)(void *), void *prep_ctx,
+                                    ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    HomeWhere where = t->where;
+    g_store_languages = t->store_languages;
+    if (!patches_ready(err, errn)) return false;
+
+    const PkgMeta *app = pkg_meta(pkg, META_APPLICATION, 0);
+    if (!app) {
+        snprintf(err, errn, "%s holds no base game.", base_name(name));
+        return false;
+    }
+    const PkgMeta *patch = NULL;
+    for (int k = 0; pkg_meta(pkg, META_PATCH, k); k++) {
+        const PkgMeta *m = pkg_meta(pkg, META_PATCH, k);
+        if (m->other_id == app->title_id && (!patch || m->version > patch->version)) patch = m;
+    }
+
+    Job *j = calloc(1, sizeof(Job));
+    if (!j) { snprintf(err, errn, "Not enough memory."); return false; }
+    j->stream_mode = true;
+    j->pkg[0] = pkg; /* owned by caller; cleared before job_close */
+    j->t = *t;
+    j->t.files = HOME_FILES_DUMP;
+    j->t.stub_package = false;
+    j->info.where = where;
+    j->info.files_sd = false;
+
+    Meta *dlc_metas = NULL;
+    int dlc_count = 0, dlc_cap = 0;
+    int *order = NULL;
+    uint8_t (*all_keys)[16] = NULL;
+    bool ok = false, stopped = false, wrote = false, opened = false;
+    char path[96], e2[300];
+    uint64_t app_id = app->title_id;
+    ini_path(app_id, path, sizeof(path));
+
+    if (!add_meta(j, pkg, app, err, errn)) goto done;
+    if (patch && !add_meta(j, pkg, patch, err, errn)) goto done;
+
+    HomeInstall *in = &j->info;
+    in->app_id = app_id;
+    in->version = patch ? patch->version : app->version;
+
+    /* Collect any bundled DLC (META_AOC) for this base game in the same single pass. */
+    for (int k = 0; pkg_meta(pkg, META_AOC, k); k++) {
+        const PkgMeta *dm = pkg_meta(pkg, META_AOC, k);
+        if (dm->other_id != app_id) continue;
+        if (dm->required > in->version) continue;
+        bool dup = false;
+        for (int d = 0; d < dlc_count; d++)
+            if (rd64(dlc_metas[d].key) == dm->title_id) { dup = true; break; }
+        if (dup) continue;
+        if (dlc_count == dlc_cap) {
+            int nc = dlc_cap ? dlc_cap * 2 : 8;
+            Meta *g = realloc(dlc_metas, (size_t)nc * sizeof(Meta));
+            if (!g) { snprintf(err, errn, "Not enough memory."); goto done; }
+            dlc_metas = g;
+            dlc_cap = nc;
+        }
+        if (!stream_add_meta_into(j, pkg, dm, &dlc_metas[dlc_count], err, errn)) goto done;
+        dlc_count++;
+    }
+
+    bool s2_edition = false;
+    for (int i = 0; i < j->item_count; i++)
+        if (j->items[i].program && (j->items[i].program_id >> 56) == 0x04 && (j->items[i].program_id & 0xfff) > 0)
+            s2_edition = true;
+
+    /* Only probe Control NCA during planning if it is small/preloaded; large Control NCAs
+       (>24 MiB) are handled naturally when the stream reaches their offset in install_item(). */
+    if (stream_control_is_safe_to_probe(pkg, app, patch)) {
+        PkgControl ctl;
+        if (pkg_control(pkg, patch ? pkg : NULL, s2_edition ? 1 : 0, &ctl)) {
+            snprintf(in->name, sizeof(in->name), "%s", ctl.name);
+            snprintf(in->display_version, sizeof(in->display_version), "%s", ctl.display_version);
+            j->device_size = (int64_t)ctl.save_device;
+            j->device_journal = (int64_t)ctl.save_device_journal;
+            pkg_control_free(&ctl);
+        }
+    }
+    if (!in->name[0]) nsp_name_from_file(name, in->name, sizeof(in->name));
+    if (!in->name[0]) snprintf(in->name, sizeof(in->name), "%016llx", (unsigned long long)app_id);
+
+    for (int i = 0; i < j->item_count; i++) {
+        Item *it = &j->items[i];
+        in->contents++;
+        in->bytes += (int64_t)it->size;
+        in->converted += it->convert;
+        if (it->plain && !it->pkg->have_header_key) {
+            snprintf(err, errn, "This game's files are not encrypted. prod.keys is needed to put them on HOME.");
+            goto done;
+        }
+        if (!it->program || !(it->convert || it->cartridge || it->plain)) continue;
+        in->code_infos++;
+        bool known = false;
+        for (int k = 0; k < j->program_count; k++) known |= j->programs[k] == it->program_id;
+        if (!known && grow(&j->programs, &j->program_cap, j->program_count + 1, sizeof(uint64_t)))
+            j->programs[j->program_count++] = it->program_id;
+    }
+
+    if (plat_signature_patches() != 1) {
+        int rc = plat_signature_patches_set(true);
+        if (plat_signature_patches() != 1) {
+            snprintf(err, errn, "Signature patches could not be turned on (0x%x).", (unsigned)rc);
+            goto done;
+        }
+    }
+
+    if (!open_where(where, err, errn)) goto done;
+    opened = true;
+
+    /* Existing-install check without re-opening from disk (mirrors check_free + console_plan). */
+    int exists = home_record_exists(app_id);
+    if (exists < 0) {
+        snprintf(err, errn, "The console's title list cannot be read (%s).", home_last_error());
+        goto close;
+    }
+    bool ours = home_is_ours(app_id);
+    j->console_n = 0;
+    if (ours) {
+        char *old_t = read_text(VFS_SD, path, 64 * 1024);
+        int n = 0;
+        uint8_t *c = old_t ? ini_records(old_t, "console=", &n) : NULL;
+        if (c && n && console_room(j, n)) {
+            j->console_n = n;
+            memcpy(j->console, c, 24 * (size_t)n);
+        }
+        free(c);
+        free(old_t);
+    } else if (exists) {
+        int n = 0, r = 0;
+        for (int cap = 64; !r; cap *= 2) {
+            if (!console_room(j, cap)) { snprintf(err, errn, "Not enough memory."); goto close; }
+            r = home_record_list(app_id, j->console, j->console_cap, &n);
+            if (!r && n < j->console_cap) break;
+        }
+        if (r) {
+            snprintf(err, errn, "This game (%016llx) is already on the console, and its HOME entry can't be read (%s).",
+                     (unsigned long long)app_id, home_last_error());
+            goto close;
+        }
+        j->console_n = n;
+        for (int i = 0; i < n; i++) {
+            if (j->console[i][12] == META_APPLICATION &&
+                (j->console[i][16] == STORAGE_NAND || j->console[i][16] == STORAGE_SD)) {
+                snprintf(err, errn, "This game (%016llx) is already installed on the console. SeedSwap leaves it alone.",
+                         (unsigned long long)app_id);
+                goto close;
+            }
+        }
+    }
+    if (j->console_n) {
+        bool theirs = false;
+        uint32_t tv = 0;
+        for (int i = 0; i < j->console_n; i++) {
+            if (j->console[i][12] == META_PATCH) {
+                theirs = true;
+                if (rd32(j->console[i] + 8) > tv) tv = rd32(j->console[i] + 8);
+            }
+        }
+        const Meta *mine = NULL;
+        for (int k = 0; k < j->meta_count; k++)
+            if (j->metas[k].key[12] == META_PATCH) mine = &j->metas[k];
+        if (theirs && mine && mine->version <= tv) {
+            /* Drop the older bundled patch from this stream job without re-opening pkg. */
+            app_log("HOME stream: %016llx: keeping console update v%u, skipping older bundled v%u",
+                    (unsigned long long)app_id, tv, mine->version);
+            for (int k = 0; k < j->meta_count; k++) free(j->metas[k].cnmt);
+            j->meta_count = 0;
+            j->item_count = 0;
+            j->program_count = 0;
+            in->contents = 0;
+            in->bytes = 0;
+            in->converted = 0;
+            in->code_infos = 0;
+            in->version = app->version;
+            if (!add_meta(j, pkg, app, err, errn)) goto close;
+            for (int d = 0; d < dlc_count; d++) {
+                free(dlc_metas[d].cnmt);
+                dlc_metas[d].cnmt = NULL;
+            }
+            dlc_count = 0;
+            for (int k = 0; pkg_meta(pkg, META_AOC, k); k++) {
+                const PkgMeta *dm = pkg_meta(pkg, META_AOC, k);
+                if (dm->other_id != app_id || dm->required > tv) continue;
+                if (!stream_add_meta_into(j, pkg, dm, &dlc_metas[dlc_count], err, errn)) goto close;
+                dlc_count++;
+            }
+            for (int i = 0; i < j->item_count; i++) {
+                Item *it = &j->items[i];
+                in->contents++;
+                in->bytes += (int64_t)it->size;
+                in->converted += it->convert;
+                if (it->program && (it->convert || it->cartridge || it->plain)) {
+                    in->code_infos++;
+                    bool known = false;
+                    for (int k = 0; k < j->program_count; k++) known |= j->programs[k] == it->program_id;
+                    if (!known && grow(&j->programs, &j->program_cap, j->program_count + 1, sizeof(uint64_t)))
+                        j->programs[j->program_count++] = it->program_id;
+                }
+            }
+            mine = NULL;
+        }
+        for (int i = 0; i < j->console_n; i++) {
+            uint8_t type = j->console[i][12];
+            j->keep[i] = type != META_APPLICATION && (type != META_PATCH || !mine);
+        }
+    }
+    if (!ours) {
+        for (int i = 0; i < j->item_count; i++) {
+            if (home_content_has(j->items[i].id)) {
+                snprintf(err, errn, "Some of this game's data is already %s from another install. "
+                         "SeedSwap leaves it alone.", home_where_name(where));
+                goto close;
+            }
+        }
+    }
+
+    if (ours) {
+        char *old = read_text(VFS_SD, path, 64 * 1024);
+        bool had_old = old != NULL;
+        HomeWhere at = old ? where_of(old) : where;
+        bool gone = old && (at == where || open_where(at, e2, sizeof(e2))) && undo(app_id, old, true, e2, sizeof(e2));
+        free(old);
+        if (at != where && !open_where(where, err, errn)) goto close;
+        if (!gone) {
+            snprintf(err, errn, "The earlier install could not be removed: %s", had_old ? e2 : "its list cannot be read.");
+            goto close;
+        }
+        hosts_forget_asked(app_id);
+    }
+
+    int64_t room = home_free_space();
+    if (room >= 0 && room < in->bytes + HOME_STREAM_HEADROOM) {
+        char need_s[32], have_s[32];
+        fmt_bytes(in->bytes + HOME_STREAM_HEADROOM, need_s, sizeof(need_s));
+        fmt_bytes(room, have_s, sizeof(have_s));
+        snprintf(err, errn, "Not enough space %s: need %s, have %s free.", home_where_name(where), need_s, have_s);
+        goto close;
+    }
+
+    if (!write_ini(j, false) || !stream_append_ini_keys(path, dlc_metas, dlc_count)) {
+        snprintf(err, errn, "%s cannot be written (%s).", path, vfs_last_error());
+        goto close;
+    }
+    wrote = true;
+    {
+        char dir[64];
+        klfs_dir(app_id, dir, sizeof(dir));
+        dlc_beside_clear(dir, app_id);
+    }
+
+    /* Planning is complete — allow large forward skips in NupStream from here on. */
+    if (on_prepared) on_prepared(prep_ctx);
+
+    order = malloc((size_t)(j->item_count > 0 ? j->item_count : 1) * sizeof(int));
+    if (!order) { snprintf(err, errn, "Not enough memory."); goto close; }
+    stream_sort_order(j, order);
+
+    app_log("HOME stream: installing %016llx v%u %s: %d files (%d DLC), %lld bytes",
+            (unsigned long long)app_id, in->version, home_where_name(where),
+            in->contents, dlc_count, (long long)in->bytes);
+
+    int64_t done = 0;
+    for (int k = 0; k < j->item_count; k++) {
+        if (!install_item(j, order[k], cb, &done, &stopped, err, errn)) goto close;
+    }
+    if (cb && !cb(1.0f, "Adding the game to HOME")) {
+        stopped = true;
+        snprintf(err, errn, "Stopped.");
+        goto close;
+    }
+    if (!write_codeinfos(j, err, errn)) goto close;
+    if (j->stand_game && j->fitted_npdm && npdm_program(j->stand_game, j->stand_game_n)) {
+        char sdir[64];
+        klfs_dir(npdm_program(j->stand_game, j->stand_game_n), sdir, sizeof(sdir));
+        if (mkdirs(VFS_SD, sdir))
+            stand_apply(sdir, j->stand_game, j->stand_game_n, j->fitted_npdm, j->fitted_npdm_n, j->stand_slots, "home");
+    }
+
+    int total_metas = j->meta_count + dlc_count;
+    all_keys = calloc((size_t)(total_metas > 0 ? total_metas : 1), 16);
+    if (!all_keys) { snprintf(err, errn, "Not enough memory."); goto close; }
+    for (int i = 0; i < j->meta_count; i++) {
+        size_t n = 0;
+        uint8_t *blob = meta_blob(j, &j->metas[i], &n);
+        int r = blob ? home_meta_set(j->metas[i].key, blob, n) : -1;
+        free(blob);
+        if (r) {
+            snprintf(err, errn, "The content list could not be saved (%s).", blob ? home_last_error() : "no memory");
+            goto close;
+        }
+        memcpy(all_keys[i], j->metas[i].key, 16);
+    }
+    for (int d = 0; d < dlc_count; d++) {
+        size_t n = 0;
+        uint8_t *blob = meta_blob(j, &dlc_metas[d], &n);
+        int r = blob ? home_meta_set(dlc_metas[d].key, blob, n) : -1;
+        free(blob);
+        if (r) {
+            snprintf(err, errn, "A bundled DLC content list could not be saved (%s).", blob ? home_last_error() : "no memory");
+            goto close;
+        }
+        memcpy(all_keys[j->meta_count + d], dlc_metas[d].key, 16);
+    }
+
+    int nb = 0;
+    uint8_t (*beside)[24] = j->console_n ? malloc(24 * (size_t)j->console_n) : NULL;
+    for (int i = 0; beside && i < j->console_n; i++)
+        if (j->keep[i]) memcpy(beside[nb++], j->console[i], 24);
+    if (j->console_n && (!beside || (home_record_exists(app_id) == 1 && home_record_delete(app_id)) ||
+                         home_record_push_with(app_id, (const uint8_t (*)[16])all_keys, total_metas,
+                                               (const uint8_t (*)[24])beside, nb))) {
+        snprintf(err, errn, "The HOME entry could not be added (%s).", beside ? home_last_error() : "no memory");
+        free(beside);
+        goto close;
+    }
+    free(beside);
+    if (!j->console_n && home_record_push(app_id, (const uint8_t (*)[16])all_keys, total_metas)) {
+        snprintf(err, errn, "The HOME entry could not be added (%s).", home_last_error());
+        goto close;
+    }
+
+    if (j->device_save) {
+        int made = save_create_device(app_id, j->device_size, j->device_journal);
+        if (made < 0)
+            app_log("HOME stream: %016llx: device save failed (%s)", (unsigned long long)app_id, vfs_last_error());
+    }
+    if (home_launch_version(app_id, in->version)) app_log("HOME stream: launch version not set (%s)", home_last_error());
+    {
+        char hide_err[240] = "";
+        if (!home_hide_update(app_id, in->version, hide_err, sizeof(hide_err)))
+            app_log("HOME stream: %016llx: update prompt not suppressed (%s)", (unsigned long long)app_id,
+                    hide_err[0] ? hide_err : "version list unchanged");
+    }
+    if (home_control_invalidate(app_id)) app_log("HOME stream: name cache not cleared (%s)", home_last_error());
+    if (!write_ini(j, true) || !stream_append_ini_keys(path, dlc_metas, dlc_count))
+        app_log("HOME stream: %s not marked complete (%s)", path, vfs_last_error());
+
+    in->complete = true;
+    in->dlc = dlc_count;
+    if (out) *out = *in;
+    hosts_mark_stale(app_id);
+    app_log("HOME stream: installed %016llx (%d DLC)", (unsigned long long)app_id, dlc_count);
+    ok = true;
+
+close:
+    if (!ok && wrote) {
+        char *old_t = read_text(VFS_SD, path, 128 * 1024);
+        if (old_t && undo(app_id, old_t, true, e2, sizeof(e2))) vfs_delete(VFS_SD, path);
+        else app_log("HOME stream: undo of %016llx incomplete: %s", (unsigned long long)app_id, old_t ? e2 : "list unreadable");
+        free(old_t);
+        app_log("HOME stream: install of %016llx %s: %s", (unsigned long long)app_id, stopped ? "stopped" : "failed", err);
+    }
+    if (opened) home_close();
+done:
+    free(all_keys);
+    free(order);
+    for (int d = 0; d < dlc_count; d++) free(dlc_metas[d].cnmt);
+    free(dlc_metas);
+    j->pkg[0] = NULL;
+    job_close(j);
+    free(j);
+    return ok;
+}
+
+static bool stream_install_update_pkg(Pkg *pkg, const char *name,
+                                      void (*on_prepared)(void *), void *prep_ctx,
+                                      ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    if (!patches_ready(err, errn)) return false;
+    const PkgMeta *patch = NULL;
+    for (int k = 0; pkg_meta(pkg, META_PATCH, k); k++) {
+        const PkgMeta *m = pkg_meta(pkg, META_PATCH, k);
+        if (!patch || m->version > patch->version) patch = m;
+    }
+    if (!patch) {
+        snprintf(err, errn, "%s holds no update.", base_name(name));
+        return false;
+    }
+    uint64_t app = patch->other_id ? (patch->other_id & ~0xfffull) : (patch->title_id & ~0xfffull);
+
+    char ipath[96];
+    ini_path(app, ipath, sizeof(ipath));
+    char *ini = read_text(VFS_SD, ipath, 64 * 1024);
+    HomeInstall in;
+    memset(&in, 0, sizeof(in));
+    bool ours = ini && parse_install(ini, &in);
+    if (ours && !in.complete) {
+        snprintf(err, errn, "The install of %016llx didn't finish. Add it to HOME again first.", (unsigned long long)app);
+        free(ini);
+        return false;
+    }
+    if (ours && in.files_sd) {
+        snprintf(err, errn, "%016llx runs from its library copy on SD, where an original update can't be applied.",
+                 (unsigned long long)app);
+        free(ini);
+        return false;
+    }
+
+    Job *j = calloc(1, sizeof(Job));
+    uint8_t (*rec)[24] = NULL, (*nrec)[24] = NULL;
+    uint8_t *old_ids = NULL, *new_ids = NULL, *drop_ids = NULL;
+    int old_n = 0, new_n = 0, drop_n = 0, rn = 0;
+    uint8_t old_patch[8][16];
+    int old_patch_n = 0;
+    bool *made = NULL;
+    int *order = NULL;
+    char *nini = NULL;
+    bool ok = false, opened = false, wrote_meta = false, pushed = false, stopped = false;
+    uint32_t installed_ver = 0;
+    if (!j) { snprintf(err, errn, "Not enough memory."); free(ini); return false; }
+    j->stream_mode = true;
+    j->pkg[0] = pkg;
+    j->t.files = HOME_FILES_DUMP;
+    j->t.where = HOME_NAND;
+
+    if (!add_meta(j, pkg, patch, err, errn)) goto out;
+    j->info.app_id = app;
+    j->info.version = patch->version;
+
+    HomeWhere where = HOME_NAND;
+    bool located = false;
+    if (ours) {
+        where = in.where;
+        if (!open_where(where, err, errn)) goto out;
+        opened = true;
+        located = home_record_exists(app) == 1;
+    } else {
+        HomeWhere check_order[2] = {HOME_NAND, HOME_SD};
+        for (int i = 0; i < 2 && !located; i++) {
+            if (home_open(check_order[i])) continue;
+            opened = true;
+            free(rec);
+            rec = NULL;
+            rn = upd_list_record(app, &rec);
+            bool has_app = false;
+            for (int k = 0; k < rn; k++) {
+                if (rec[k][12] == META_APPLICATION && upd_same_app(rd64(rec[k]), app)) {
+                    has_app = true;
+                    where = rec[k][16] == STORAGE_SD ? HOME_SD : HOME_NAND;
+                }
+            }
+            if (has_app && where == check_order[i]) located = true;
+            else { home_close(); opened = false; }
+        }
+    }
+    if (!located) {
+        snprintf(err, errn, "Base game %016llx is not installed on HOME. Install the base game first.", (unsigned long long)app);
+        goto out;
+    }
+    j->info.where = where;
+    j->t.where = where;
+    free(rec);
+    rec = NULL;
+    rn = upd_list_record(app, &rec);
+    if (rn <= 0) {
+        int nl = 0;
+        uint8_t *lk = ours ? ini_keys(ini, &nl) : NULL;
+        if (!lk || nl <= 0) {
+            free(lk);
+            snprintf(err, errn, "The HOME entry of %016llx can't be read (%s).", (unsigned long long)app, home_last_error());
+            goto out;
+        }
+        rec = calloc((size_t)nl, 24);
+        if (!rec) { free(lk); snprintf(err, errn, "Not enough memory."); goto out; }
+        for (int i = 0; i < nl; i++) {
+            memcpy(rec[i], lk + 16 * i, 16);
+            rec[i][16] = where == HOME_NAND ? STORAGE_NAND : STORAGE_SD;
+        }
+        rn = nl;
+        free(lk);
+    }
+    bool has_app = false;
+    for (int i = 0; i < rn; i++) {
+        if (rec[i][12] == META_APPLICATION && upd_same_app(rd64(rec[i]), app)) has_app = true;
+        if (upd_is_patch_of(rec[i], app)) {
+            if (rd32(rec[i] + 8) > installed_ver) installed_ver = rd32(rec[i] + 8);
+            if (old_patch_n < 8 && memcmp(rec[i], j->metas[0].key, 16)) memcpy(old_patch[old_patch_n++], rec[i], 16);
+        }
+    }
+    if (!has_app) {
+        snprintf(err, errn, "The HOME entry of %016llx has no base game part.", (unsigned long long)app);
+        goto out;
+    }
+    if (ours && in.version > installed_ver) installed_ver = in.version;
+    if (patch->version < installed_ver) {
+        snprintf(err, errn, "This update is v%u, but v%u is already installed for %016llx.", patch->version,
+                 installed_ver, (unsigned long long)app);
+        goto out;
+    }
+
+    int64_t need = 0;
+    made = calloc((size_t)j->item_count + 1, sizeof(bool));
+    new_ids = malloc(16 * ((size_t)j->item_count + 1));
+    order = malloc((size_t)(j->item_count > 0 ? j->item_count : 1) * sizeof(int));
+    if (!made || !new_ids || !order) { snprintf(err, errn, "Not enough memory."); goto out; }
+    for (int i = 0; i < j->item_count; i++) {
+        memcpy(new_ids + 16 * new_n++, j->items[i].id, 16);
+        if (!home_content_has(j->items[i].id)) need += (int64_t)j->items[i].size;
+        if (j->items[i].plain && !pkg->have_header_key) {
+            snprintf(err, errn, "This update's files are not encrypted. prod.keys is needed.");
+            goto out;
+        }
+        if (j->items[i].program && (j->items[i].convert || j->items[i].cartridge || j->items[i].plain)) {
+            bool known = false;
+            for (int k = 0; k < j->program_count; k++) known |= j->programs[k] == j->items[i].program_id;
+            if (!known && grow(&j->programs, &j->program_cap, j->program_count + 1, sizeof(uint64_t)))
+                j->programs[j->program_count++] = j->items[i].program_id;
+        }
+    }
+    j->info.bytes = need;
+    j->info.contents = j->item_count;
+    int64_t room = home_free_space();
+    if (room >= 0 && room < need + HOME_STREAM_HEADROOM) {
+        char a[32], b[32];
+        fmt_bytes(need + HOME_STREAM_HEADROOM, a, sizeof(a));
+        fmt_bytes(room, b, sizeof(b));
+        snprintf(err, errn, "The update needs %s %s; %s is free.", a, home_where_name(where), b);
+        goto out;
+    }
+    if (plat_signature_patches() != 1) {
+        int rc = plat_signature_patches_set(true);
+        if (plat_signature_patches() != 1) {
+            snprintf(err, errn, "Signature patches could not be turned on (0x%x).", (unsigned)rc);
+            goto out;
+        }
+    }
+    for (int p = 0; p < old_patch_n; p++) {
+        uint8_t *ids = NULL;
+        int n = upd_meta_contents(old_patch[p], &ids);
+        if (n > 0) {
+            uint8_t *g = realloc(old_ids, 16 * (size_t)(old_n + n));
+            if (g) { old_ids = g; memcpy(old_ids + 16 * old_n, ids, 16 * (size_t)n); old_n += n; }
+        }
+        free(ids);
+    }
+
+    if (on_prepared) on_prepared(prep_ctx);
+    stream_sort_order(j, order);
+
+    app_log("HOME stream: %016llx: adding update v%u %s", (unsigned long long)app, patch->version, home_where_name(where));
+    int64_t done = 0;
+    for (int k = 0; k < j->item_count; k++) {
+        int idx = order[k];
+        if (home_content_has(j->items[idx].id)) continue;
+        made[idx] = true;
+        if (!upd_install_item(j, idx, cb, &done, &stopped, err, errn)) goto undo;
+    }
+    if (cb && !cb(1.0f, "Adding the update to HOME")) { stopped = true; snprintf(err, errn, "Stopped."); goto undo; }
+    if (!upd_merge_codeinfos(j, err, errn)) goto undo;
+    {
+        size_t n = 0;
+        uint8_t *blob = meta_blob(j, &j->metas[0], &n);
+        int r = blob ? home_meta_set(j->metas[0].key, blob, n) : -1;
+        free(blob);
+        if (r) { snprintf(err, errn, "The update's content list could not be saved (%s).", home_last_error()); goto undo; }
+        wrote_meta = true;
+    }
+
+    nrec = calloc((size_t)rn + 1, 24);
+    if (!nrec) { snprintf(err, errn, "Not enough memory."); goto undo; }
+    int nn = 0;
+    for (int i = 0; i < rn; i++)
+        if (!upd_is_patch_of(rec[i], app)) memcpy(nrec[nn++], rec[i], 24);
+    memcpy(nrec[nn], j->metas[0].key, 16);
+    nrec[nn][16] = where == HOME_NAND ? STORAGE_NAND : STORAGE_SD;
+    nn++;
+    pushed = true;
+    if ((home_record_exists(app) == 1 && home_record_delete(app)) ||
+        home_record_push_with(app, NULL, 0, (const uint8_t (*)[24])nrec, nn)) {
+        snprintf(err, errn, "The HOME entry could not be updated (%s).", home_last_error());
+        goto undo;
+    }
+
+    drop_ids = malloc(16 * ((size_t)old_n + 1));
+    for (int p = 0; p < old_patch_n; p++)
+        if (home_meta_remove(old_patch[p]))
+            app_log("HOME stream: older update content list not removed (%s)", home_last_error());
+    for (int i = 0; drop_ids && i < old_n; i++) {
+        const uint8_t *id = old_ids + 16 * i;
+        if (upd_id_in(new_ids, new_n, id) || upd_id_in(drop_ids, drop_n, id)) continue;
+        bool used = false;
+        for (int k = 0; k < nn && !used; k++) {
+            uint8_t *ids = NULL;
+            int n = upd_meta_contents(nrec[k], &ids);
+            used = n > 0 && upd_id_in(ids, n, id);
+            free(ids);
+        }
+        if (used) continue;
+        memcpy(drop_ids + 16 * drop_n++, id, 16);
+        if (home_content_has(id) && home_content_delete(id))
+            app_log("HOME stream: older update data not removed (%s)", home_last_error());
+    }
+    if (ours) {
+        nini = upd_ini_rewrite(ini, j, new_ids, new_n, drop_ids, drop_n, app);
+        if (nini) {
+            char num[32];
+            snprintf(num, sizeof(num), "%u", patch->version);
+            ini_text_set(&nini, "version", num);
+            if (nini && !write_text(VFS_SD, ipath, nini))
+                app_log("HOME stream: %s not updated (%s)", ipath, vfs_last_error());
+        }
+    }
+    if (home_launch_version(app, patch->version)) app_log("HOME stream: launch version not set (%s)", home_last_error());
+    {
+        char hide_err[240] = "";
+        if (!home_hide_update(app, patch->version, hide_err, sizeof(hide_err)))
+            app_log("HOME stream: %016llx: update prompt not suppressed (%s)", (unsigned long long)app,
+                    hide_err[0] ? hide_err : "version list unchanged");
+    }
+    if (home_control_invalidate(app)) app_log("HOME stream: name cache not cleared (%s)", home_last_error());
+    home_diag_update_lock(app, patch->version);
+    if (out) {
+        if (ours) *out = in;
+        else memset(out, 0, sizeof(*out));
+        out->app_id = app;
+        out->version = patch->version;
+        out->bytes = need;
+        out->where = where;
+        out->complete = true;
+    }
+    ok = true;
+    goto out;
+
+undo:
+    for (int i = 0; made && i < j->item_count; i++)
+        if (made[i] && home_content_has(j->items[i].id)) home_content_delete(j->items[i].id);
+    if (wrote_meta) home_meta_remove(j->metas[0].key);
+    if (pushed && rec && rn > 0) {
+        if (home_record_exists(app) == 1) home_record_delete(app);
+        home_record_push_with(app, NULL, 0, (const uint8_t (*)[24])rec, rn);
+    }
+out:
+    if (opened) home_close();
+    free(rec);
+    free(nrec);
+    free(old_ids);
+    free(new_ids);
+    free(drop_ids);
+    free(made);
+    free(order);
+    free(nini);
+    free(ini);
+    j->pkg[0] = NULL;
+    job_close(j);
+    free(j);
+    return ok;
+}
+
+static bool stream_install_dlc_pkg(Pkg *pkg, const char *name,
+                                   void (*on_prepared)(void *), void *prep_ctx,
+                                   ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    if (!patches_ready(err, errn)) return false;
+    const PkgMeta *first = pkg_meta(pkg, META_AOC, 0);
+    if (!first) {
+        snprintf(err, errn, "%s holds no DLC.", base_name(name));
+        return false;
+    }
+    uint64_t app = first->other_id & ~0xfffull;
+    char path[96];
+    ini_path(app, path, sizeof(path));
+    char *t = read_text(VFS_SD, path, 128 * 1024);
+    HomeInstall in;
+    memset(&in, 0, sizeof(in));
+    if (!t || !parse_install(t, &in)) {
+        snprintf(err, errn, "Base game %016llX is not installed on HOME. Install the base game first.", (unsigned long long)app);
+        free(t);
+        return false;
+    }
+    if (!in.complete) {
+        snprintf(err, errn, "Base game %016llX install didn't finish. Reinstall it first.", (unsigned long long)app);
+        free(t);
+        return false;
+    }
+    if (in.files_sd) {
+        snprintf(err, errn, "Base game %016llX runs from its SD library copy, where standalone DLC can't be added.", (unsigned long long)app);
+        free(t);
+        return false;
+    }
+
+    int nl = 0, nb = 0, ns = 0;
+    uint8_t *listed = ini_keys(t, &nl);
+    uint8_t *b = ini_records(t, "beside=", &nb);
+    uint8_t *skip = (listed && b) ? malloc(16 * (size_t)(nl + nb + 1)) : NULL;
+    if (skip) {
+        memcpy(skip, listed, 16 * (size_t)nl);
+        for (int i = 0; i < nb; i++) memcpy(skip + 16 * (nl + i), b + 24 * i, 16);
+        ns = nl + nb;
+    }
+    free(b);
+
+    Job *j = calloc(1, sizeof(Job));
+    Meta *dlc_metas = NULL;
+    int dlc_count = 0, dlc_cap = 0;
+    int *order = NULL;
+    bool *made = NULL;
+    char *nt = NULL;
+    uint8_t *all = NULL;
+    bool ok = false, opened = false, wrote = false, pushed = false, stopped = false;
+
+    if (!listed || !skip || !j) { snprintf(err, errn, "Not enough memory."); goto out; }
+    j->stream_mode = true;
+    j->pkg[0] = pkg;
+    j->t.files = HOME_FILES_DUMP;
+    j->t.where = in.where;
+    j->info.where = in.where;
+
+    if (!open_where(in.where, err, errn)) goto out;
+    opened = true;
+
+    int left_out = 0;
+    uint32_t needs_ver = 0;
+    for (int k = 0; pkg_meta(pkg, META_AOC, k); k++) {
+        const PkgMeta *dm = pkg_meta(pkg, META_AOC, k);
+        if ((dm->other_id & ~0xfffull) != app) continue;
+        if (key_listed(skip, ns, dm->title_id, META_AOC)) continue;
+        if (dm->required > in.version) {
+            left_out++;
+            if (dm->required > needs_ver) needs_ver = dm->required;
+            continue;
+        }
+        bool dup = false;
+        for (int d = 0; d < dlc_count; d++)
+            if (rd64(dlc_metas[d].key) == dm->title_id) { dup = true; break; }
+        if (dup) continue;
+        if (dlc_count == dlc_cap) {
+            int nc = dlc_cap ? dlc_cap * 2 : 8;
+            Meta *g = realloc(dlc_metas, (size_t)nc * sizeof(Meta));
+            if (!g) { snprintf(err, errn, "Not enough memory."); goto out; }
+            dlc_metas = g;
+            dlc_cap = nc;
+        }
+        if (!stream_add_meta_into(j, pkg, dm, &dlc_metas[dlc_count], err, errn)) goto out;
+        dlc_count++;
+    }
+    if (dlc_count == 0) {
+        if (left_out > 0)
+            snprintf(err, errn, "This DLC requires game update v%u (installed v%u).", needs_ver, in.version);
+        else
+            snprintf(err, errn, "All DLC in this file is already installed on %016llX.", (unsigned long long)app);
+        goto out;
+    }
+
+    int64_t need = 0;
+    for (int i = 0; i < j->item_count; i++)
+        if (!home_content_has(j->items[i].id)) need += (int64_t)j->items[i].size;
+    j->info.bytes = need;
+    int64_t room = home_free_space();
+    if (room >= 0 && room < need + HOME_STREAM_HEADROOM) {
+        char a[32], bb[32];
+        fmt_bytes(need + HOME_STREAM_HEADROOM, a, sizeof(a));
+        fmt_bytes(room, bb, sizeof(bb));
+        snprintf(err, errn, "The DLC needs %s %s; %s is free.", a, home_where_name(in.where), bb);
+        goto out;
+    }
+    if (plat_signature_patches() != 1) {
+        plat_signature_patches_set(true);
+        if (plat_signature_patches() != 1) {
+            snprintf(err, errn, "Signature patches could not be turned on.");
+            goto out;
+        }
+    }
+
+    size_t cap = strlen(t) + 48 * (size_t)(dlc_count + j->item_count) + 64;
+    if (!(nt = malloc(cap))) { snprintf(err, errn, "Not enough memory."); goto out; }
+    strcpy(nt, t);
+    if (nt[0] && nt[strlen(nt) - 1] != '\n') strcat(nt, "\n");
+    for (int d = 0; d < dlc_count; d++) {
+        char h[33], line[48];
+        hex(dlc_metas[d].key, 16, h);
+        snprintf(line, sizeof(line), "key=%s\n", h);
+        strcat(nt, line);
+    }
+    for (int i = 0; i < j->item_count; i++) {
+        char h[33], line[48];
+        hex(j->items[i].id, 16, h);
+        snprintf(line, sizeof(line), "content=%s\n", h);
+        strcat(nt, line);
+    }
+    char num[32];
+    snprintf(num, sizeof(num), "%d", in.contents + j->item_count);
+    ini_text_set(&nt, "contents", num);
+    snprintf(num, sizeof(num), "%lld", (long long)(in.bytes + need));
+    ini_text_set(&nt, "bytes", num);
+    if (!nt || !write_text(VFS_SD, path, nt)) {
+        snprintf(err, errn, "%s cannot be written (%s).", path, vfs_last_error());
+        goto out;
+    }
+    wrote = true;
+
+    if (on_prepared) on_prepared(prep_ctx);
+    order = malloc((size_t)(j->item_count > 0 ? j->item_count : 1) * sizeof(int));
+    made = calloc((size_t)j->item_count + 1, sizeof(bool));
+    if (!order || !made) { snprintf(err, errn, "Not enough memory."); goto undo; }
+    stream_sort_order(j, order);
+
+    int64_t done = 0;
+    for (int k = 0; k < j->item_count; k++) {
+        int idx = order[k];
+        if (home_content_has(j->items[idx].id)) continue;
+        made[idx] = true;
+        if (!install_item(j, idx, cb, &done, &stopped, err, errn)) goto undo;
+    }
+    if (cb && !cb(1.0f, "Adding the DLC to HOME")) { stopped = true; snprintf(err, errn, "Stopped."); goto undo; }
+    for (int d = 0; d < dlc_count; d++) {
+        size_t n = 0;
+        uint8_t *blob = meta_blob(j, &dlc_metas[d], &n);
+        int r = blob ? home_meta_set(dlc_metas[d].key, blob, n) : -1;
+        free(blob);
+        if (r) { snprintf(err, errn, "The DLC content list could not be saved (%s).", home_last_error()); goto undo; }
+    }
+    if (!(all = malloc(16 * (size_t)(nl + dlc_count)))) { snprintf(err, errn, "Not enough memory."); goto undo; }
+    memcpy(all, listed, 16 * (size_t)nl);
+    for (int d = 0; d < dlc_count; d++) memcpy(all + 16 * (nl + d), dlc_metas[d].key, 16);
+    if (home_record_exists(app) == 1 && home_record_delete(app)) {
+        snprintf(err, errn, "The HOME entry could not be updated (%s).", home_last_error());
+        goto undo;
+    }
+    pushed = true;
+    if (push_entry(app, all, nl + dlc_count, t)) {
+        snprintf(err, errn, "The HOME entry could not be updated (%s).", home_last_error());
+        goto undo;
+    }
+    if (home_control_invalidate(app)) app_log("HOME stream: name cache not cleared (%s)", home_last_error());
+    if (out) {
+        *out = in;
+        out->bytes = need;
+        out->dlc = dlc_count;
+        out->complete = true;
+    }
+    app_log("HOME stream: %016llx: added %d DLC", (unsigned long long)app, dlc_count);
+    ok = true;
+    goto out;
+
+undo:
+    if (wrote) {
+        bool gone = true;
+        for (int d = 0; d < dlc_count; d++) home_meta_remove(dlc_metas[d].key);
+        for (int i = 0; made && i < j->item_count; i++)
+            if (made[i] && home_content_has(j->items[i].id) && home_content_delete(j->items[i].id)) gone = false;
+        if (pushed) push_entry(app, listed, nl, t);
+        if (gone) write_text(VFS_SD, path, t);
+    }
+out:
+    if (opened) home_close();
+    free(all);
+    free(nt);
+    free(made);
+    free(order);
+    for (int d = 0; d < dlc_count; d++) free(dlc_metas[d].cnmt);
+    free(dlc_metas);
+    free(skip);
+    free(listed);
+    free(t);
+    if (j) { j->pkg[0] = NULL; job_close(j); free(j); }
+    return ok;
+}
+
+bool home_stream_install(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path, const HomeTarget *t,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, HomeStreamKind *out_kind,
+                         char *err, size_t errn) {
+    if (err && errn) err[0] = 0;
+    char *keys = (keys_path && keys_path[0]) ? keys_read(keys_path) : NULL;
+    if (!keys) {
+        snprintf(err, errn, "prod.keys not found or unreadable. Place your console keys on SD and try again.");
+        return false;
+    }
+    char e2[300] = "";
+    Pkg *pkg = pkg_open(read, user, size, keys, e2, sizeof(e2));
+    memset(keys, 0, strlen(keys));
+    free(keys);
+    if (!pkg) {
+        snprintf(err, errn, "%s: %s", base_name(name ? name : "stream"), e2[0] ? e2 : "cannot parse package");
+        return false;
+    }
+    bool ok = false;
+    if (pkg_meta(pkg, META_APPLICATION, 0)) {
+        if (out_kind) *out_kind = HOME_STREAM_BASE;
+        ok = stream_install_base_pkg(pkg, name ? name : "stream", t, on_prepared, prep_ctx, cb, out, err, errn);
+    } else if (pkg_meta(pkg, META_PATCH, 0)) {
+        if (out_kind) *out_kind = HOME_STREAM_UPDATE;
+        ok = stream_install_update_pkg(pkg, name ? name : "stream", on_prepared, prep_ctx, cb, out, err, errn);
+    } else if (pkg_meta(pkg, META_AOC, 0)) {
+        if (out_kind) *out_kind = HOME_STREAM_DLC;
+        ok = stream_install_dlc_pkg(pkg, name ? name : "stream", on_prepared, prep_ctx, cb, out, err, errn);
+    } else {
+        snprintf(err, errn, "%s contains no installable base game, update, or DLC.", base_name(name ? name : "stream"));
+    }
+    pkg_close(pkg);
+    return ok;
+}
+
+bool home_install_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path, const HomeTarget *t,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    HomeStreamKind kind = HOME_STREAM_BASE;
+    return home_stream_install(read, user, size, name, keys_path, t, on_prepared, prep_ctx, cb, out, &kind, err, errn);
+}
+
+bool home_update_add_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                            const char *keys_path,
+                            void (*on_prepared)(void *), void *prep_ctx,
+                            ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    if (err && errn) err[0] = 0;
+    char *keys = (keys_path && keys_path[0]) ? keys_read(keys_path) : NULL;
+    if (!keys) { snprintf(err, errn, "prod.keys not found or unreadable."); return false; }
+    char e2[300] = "";
+    Pkg *pkg = pkg_open(read, user, size, keys, e2, sizeof(e2));
+    memset(keys, 0, strlen(keys));
+    free(keys);
+    if (!pkg) { snprintf(err, errn, "%s: %s", base_name(name ? name : "stream"), e2); return false; }
+    bool ok = stream_install_update_pkg(pkg, name ? name : "stream", on_prepared, prep_ctx, cb, out, err, errn);
+    pkg_close(pkg);
+    return ok;
+}
+
+bool home_dlc_add_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
+    if (err && errn) err[0] = 0;
+    char *keys = (keys_path && keys_path[0]) ? keys_read(keys_path) : NULL;
+    if (!keys) { snprintf(err, errn, "prod.keys not found or unreadable."); return false; }
+    char e2[300] = "";
+    Pkg *pkg = pkg_open(read, user, size, keys, e2, sizeof(e2));
+    memset(keys, 0, strlen(keys));
+    free(keys);
+    if (!pkg) { snprintf(err, errn, "%s: %s", base_name(name ? name : "stream"), e2); return false; }
+    bool ok = stream_install_dlc_pkg(pkg, name ? name : "stream", on_prepared, prep_ctx, cb, out, err, errn);
+    pkg_close(pkg);
+    return ok;
 }

@@ -700,7 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard !paths.isEmpty else { return }
         window?.makeKeyAndOrderFront(nil)
         activateApp()
-        let force = paths.contains { $0.lowercased().hasSuffix(".nup") }
+        let force = paths.contains { let l = $0.lowercased(); return l.hasSuffix(".nup") || l.hasSuffix(".nsp") || l.hasSuffix(".nsz") || l.hasSuffix(".xci") || l.hasSuffix(".xcz") }
         if uiLoaded {
             nativeDrop(paths: paths, cssPoint: CGPoint(x: -1, y: -1), forceDirectInstall: force)
         } else {
@@ -874,7 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let drops = pendingDockDrops
         pendingDockDrops.removeAll()
         for paths in drops {
-            let force = paths.contains { $0.lowercased().hasSuffix(".nup") }
+            let force = paths.contains { let l = $0.lowercased(); return l.hasSuffix(".nup") || l.hasSuffix(".nsp") || l.hasSuffix(".nsz") || l.hasSuffix(".xci") || l.hasSuffix(".xcz") }
             nativeDrop(paths: paths, cssPoint: CGPoint(x: -1, y: -1), forceDirectInstall: force)
         }
     }

@@ -3,6 +3,7 @@
 // OunceVault v2B — NAND Dump (.nup/.nsp/.nsz/.xci/.xcz) Scanner, Preflight, Recovery & HOME Installer Bridge
 // Uses SeedSwap v1.13.0 engine (GPL-2.0-only, see seedswap_engine/LICENSE-SeedSwap-GPLv2).
 #include "ov_nup.h"
+#include "ov_keyscan.h"
 #include "ov_safety.h"
 #include "ov_types.h"
 
@@ -167,17 +168,7 @@ bool ov_nup_is_dump_name(const char *name) {
 }
 
 static void find_keys_path(char *out, size_t outn) {
-    out[0] = 0;
-    char own[128];
-    snprintf(own, sizeof(own), "%s/prod.keys", SS_ROOT);
-    const char *cands[] = { OV_DEFAULT_KEYS_SD_PATH, "/switch/prod.keys", own };
-    for (int i = 0; i < 3; i++) {
-        bool d = false;
-        if (vfs_stat(VFS_SD, cands[i], &d, NULL) == 0 && !d) {
-            snprintf(out, outn, "%s", cands[i]);
-            return;
-        }
-    }
+    ov_keyscan_find(out, outn, SS_ROOT);
 }
 
 static void refresh_journal_state(OvNupState *st) {
@@ -452,6 +443,45 @@ static int cmp_nup(const void *a, const void *b) {
     return strcasecmp(x->name, y->name);
 }
 
+static void match_scanned_items(OvNupState *st) {
+    for (int i = 0; i < st->count; i++) {
+        OvNupItem *it = &st->items[i];
+        for (int j = 0; j < st->home_count; j++) {
+            if (it->title_id && it->title_id == st->home[j].app_id && st->home[j].complete) {
+                it->matched_home_tid = st->home[j].app_id;
+                snprintf(it->matched_home_name, sizeof(it->matched_home_name), "%.95s", st->home[j].name);
+                if (it->kind == OV_DUMP_KIND_BASE) it->already_on_home = true;
+                break;
+            }
+        }
+        if (it->kind == OV_DUMP_KIND_DLC && !it->keys_missing) {
+            if (it->matched_home_tid) {
+                snprintf(it->note, sizeof(it->note), "Standalone DLC -> %.72s (HOME)", it->matched_home_name);
+            } else {
+                snprintf(it->note, sizeof(it->note), "Standalone DLC — install base %016llX first",
+                         (unsigned long long)it->title_id);
+            }
+        } else if (it->kind == OV_DUMP_KIND_UPDATE && !it->keys_missing) {
+            for (int k = 0; k < st->count; k++) {
+                if (k != i && st->items[k].kind == OV_DUMP_KIND_BASE &&
+                    st->items[k].format != OV_DUMP_NUP &&
+                    st->items[k].title_id && st->items[k].title_id == it->title_id) {
+                    snprintf(it->matched_base_path, sizeof(it->matched_base_path), "%.511s", st->items[k].path);
+                    break;
+                }
+            }
+            if (it->matched_home_tid) {
+                snprintf(it->note, sizeof(it->note), "Update -> installed HOME title %.60s", it->matched_home_name);
+            } else if (it->matched_base_path[0]) {
+                snprintf(it->note, sizeof(it->note), "Update -> pairs with Base dump in project_spider/ or on SD");
+            } else {
+                snprintf(it->note, sizeof(it->note), "Standalone Update — base %016llX not found",
+                         (unsigned long long)it->title_id);
+            }
+        }
+    }
+}
+
 void ov_nup_scan(OvNupState *st, bool user_mounted) {
     st->count = 0;
     st->home_count = 0;
@@ -521,43 +551,48 @@ void ov_nup_scan(OvNupState *st, bool user_mounted) {
         }
 
         if (st->count > 1) qsort(st->items, (size_t)st->count, sizeof(OvNupItem), cmp_nup);
+        match_scanned_items(st);
+    }
+}
+
+bool ov_nup_refresh_keys(OvNupState *st, bool force) {
+    if (!st || !g_ss_inited) return false;
+    char found[OV_KEYSCAN_PATH_MAX];
+    find_keys_path(found, sizeof(found));
+    bool present = found[0] != 0;
+    if (!force && st->keys_present == present && strcmp(st->keys_path, found) == 0) return false;
+    snprintf(st->keys_path, sizeof(st->keys_path), "%s", found);
+    st->keys_present = present;
+    if (st->count > 0) {
+        Library lib;
+        memset(&lib, 0, sizeof(lib));
+        lib_load(&lib);
         for (int i = 0; i < st->count; i++) {
             OvNupItem *it = &st->items[i];
-            for (int j = 0; j < st->home_count; j++) {
-                if (it->title_id && it->title_id == st->home[j].app_id && st->home[j].complete) {
-                    it->matched_home_tid = st->home[j].app_id;
-                    snprintf(it->matched_home_name, sizeof(it->matched_home_name), "%.95s", st->home[j].name);
-                    if (it->kind == OV_DUMP_KIND_BASE) it->already_on_home = true;
-                    break;
-                }
-            }
-            if (it->kind == OV_DUMP_KIND_DLC && !it->keys_missing) {
-                if (it->matched_home_tid) {
-                    snprintf(it->note, sizeof(it->note), "Standalone DLC -> %.72s (HOME)", it->matched_home_name);
-                } else {
-                    snprintf(it->note, sizeof(it->note), "Standalone DLC — install base %016llX first",
-                             (unsigned long long)it->title_id);
-                }
-            } else if (it->kind == OV_DUMP_KIND_UPDATE && !it->keys_missing) {
-                for (int k = 0; k < st->count; k++) {
-                    if (k != i && st->items[k].kind == OV_DUMP_KIND_BASE &&
-                        st->items[k].format != OV_DUMP_NUP &&
-                        st->items[k].title_id && st->items[k].title_id == it->title_id) {
-                        snprintf(it->matched_base_path, sizeof(it->matched_base_path), "%.511s", st->items[k].path);
-                        break;
-                    }
-                }
-                if (it->matched_home_tid) {
-                    snprintf(it->note, sizeof(it->note), "Update -> installed HOME title %.60s", it->matched_home_name);
-                } else if (it->matched_base_path[0]) {
-                    snprintf(it->note, sizeof(it->note), "Update -> pairs with Base dump in project_spider/ or on SD");
-                } else {
-                    snprintf(it->note, sizeof(it->note), "Standalone Update — base %016llX not found",
-                             (unsigned long long)it->title_id);
-                }
-            }
+            if (it->format == OV_DUMP_NUP) continue;
+            it->matched_home_tid = 0;
+            it->matched_home_name[0] = 0;
+            it->already_on_home = false;
+            it->matched_base_path[0] = 0;
+            it->title_id = 0;
+            it->addons = 0;
+            it->est_nand_bytes = 0;
+            snprintf(it->name, sizeof(it->name), "%.127s", it->filename);
+            probe_dump_item(it, &lib, st->keys_path);
         }
+        lib_free(&lib);
+        // Rebuild matching data for all entries to avoid stale associations.
+        for (int i = 0; i < st->count; i++) {
+            OvNupItem *it = &st->items[i];
+            it->matched_home_tid = 0;
+            it->matched_home_name[0] = 0;
+            it->already_on_home = false;
+            it->matched_base_path[0] = 0;
+        }
+        match_scanned_items(st);
     }
+    app_log("Keys: %s%s", present ? "using " : "prod.keys not found", found);
+    return true;
 }
 
 void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *out) {
@@ -671,7 +706,9 @@ void ov_nup_preflight_target(const OvNupState *st, const char *dump_path_in, boo
                              "Bundled DLC (%d, ~%s): installs after base game and adds extra time & space.",
                              out->dlc_count, dsz);
                     pf_add_warn(out, wm);
-                    if (st && !st->keys_present) {
+                    char dlc_keys[OV_KEYSCAN_PATH_MAX] = "";
+                    if (st && !st->keys_present) find_keys_path(dlc_keys, sizeof(dlc_keys));
+                    if (st && !st->keys_present && !dlc_keys[0]) {
                         pf_add_warn(out, "Note: HOME DLC installation requires prod.keys (base .nup installs without keys).");
                     }
                 }
@@ -704,9 +741,8 @@ void ov_nup_preflight_target(const OvNupState *st, const char *dump_path_in, boo
         snprintf(out->storage_label, sizeof(out->storage_label), "%s", pf_label);
         out->required_bytes = (uint64_t)total_sz;
 
-        char keys_path[128] = "";
-        if (st && st->keys_path[0]) snprintf(keys_path, sizeof(keys_path), "%s", st->keys_path);
-        else find_keys_path(keys_path, sizeof(keys_path));
+        char keys_path[OV_KEYSCAN_PATH_MAX] = "";
+        find_keys_path(keys_path, sizeof(keys_path));
 
         char *keys = keys_path[0] ? keys_read(keys_path) : NULL;
         out->keys_ok = (keys != NULL);
@@ -1063,7 +1099,7 @@ bool ov_nup_install_path_to_home_target(OvNupState *st, const char *nup_path_in,
     memset(&lib, 0, sizeof(lib));
     lib_load(&lib);
 
-    char keys_path[128];
+    char keys_path[OV_KEYSCAN_PATH_MAX];
     find_keys_path(keys_path, sizeof(keys_path));
 
     bool ok = false;
@@ -1516,6 +1552,10 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     return ov_nup_install_stream_to_home_target(stream, false, cb, ctx, out_msg, msgn);
 }
 
+static void sw1_stream_on_prepared(void *ctx) {
+    nup_stream_mark_prepared((NupStream *)ctx);
+}
+
 bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
                                          OvNupProgressFn cb, void *ctx,
                                          char *out_msg, size_t msgn) {
@@ -1536,7 +1576,7 @@ bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
     memset(&lib, 0, sizeof(lib));
     lib_load(&lib);
 
-    char keys_path[128];
+    char keys_path[OV_KEYSCAN_PATH_MAX];
     find_keys_path(keys_path, sizeof(keys_path));
 
     bool ok = false;
@@ -1552,6 +1592,72 @@ bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
     if (lib.journal_pending) {
         snprintf(out_msg, msgn, "Unfinished switch journal pending. Clear journal before streaming.");
         nup_stream_fail(stream, out_msg);
+        goto done;
+    }
+
+    // Switch 1 container streaming (.nsp / .nsz / .xci / .xcz):
+    // Install original NCAs directly into NCM in a single offset-sorted forward pass.
+    if (ov_nup_format_from_name(stream->name) != OV_DUMP_NUP) {
+        nup_stream_set_non_nup(stream, true);
+        if (!keys_path[0]) {
+            snprintf(out_msg, msgn,
+                     "prod.keys not found. Place your console keys at %s and try again.",
+                     OV_DEFAULT_KEYS_DISPLAY);
+            nup_stream_fail(stream, out_msg);
+            goto done;
+        }
+        HomeTarget st_target;
+        memset(&st_target, 0, sizeof(st_target));
+        st_target.where = where;
+        st_target.files = HOME_FILES_DUMP;
+        st_target.stub_package = false;
+
+        HomeInstall hres;
+        memset(&hres, 0, sizeof(hres));
+        HomeStreamKind skind = HOME_STREAM_BASE;
+
+        plat_keep_awake(true);
+        ok = home_stream_install(nup_stream_read, stream, nup_stream_size(stream), stream->name,
+                                 keys_path, &st_target, sw1_stream_on_prepared, stream,
+                                 ss_progress_bridge, &hres, &skind, err, sizeof(err));
+        plat_keep_awake(false);
+
+        if (!ok) {
+            const char *se = nup_stream_error(stream);
+            const char *msg = (se && se[0]) ? se : (err[0] ? err : "Switch 1 stream install failed.");
+            snprintf(out_msg, msgn, "%.390s", msg);
+            nup_stream_fail(stream, out_msg);
+            app_log("USB Direct Stream (Switch 1) failed (%s): %s", stream->name, out_msg);
+            goto done;
+        }
+
+        char bl_note[96] = "";
+        ov_blacklist_auto_clear_on_install(bl_note, sizeof(bl_note));
+        char sz[32];
+        fmt_bytes(hres.bytes, sz, sizeof(sz));
+        const char *actual_where = (hres.where == HOME_SD) ? "SD Card (HOME)" : "System Memory (NAND)";
+
+        if (skind == HOME_STREAM_UPDATE) {
+            snprintf(out_msg, msgn, "Direct-streamed update v%u for %s (%016llX, %s) to %s!%s%s",
+                     hres.version,
+                     hres.name[0] ? hres.name : "game",
+                     (unsigned long long)hres.app_id, sz, actual_where,
+                     bl_note[0] ? " " : "", bl_note);
+        } else if (skind == HOME_STREAM_DLC) {
+            snprintf(out_msg, msgn, "Direct-streamed %d DLC (%s) onto %016llX (%s)!%s%s",
+                     hres.dlc, sz, (unsigned long long)hres.app_id, actual_where,
+                     bl_note[0] ? " " : "", bl_note);
+        } else {
+            char dlc_note[48] = "";
+            if (hres.dlc > 0) snprintf(dlc_note, sizeof(dlc_note), " (+%d DLC)", hres.dlc);
+            snprintf(out_msg, msgn, "Direct-streamed %s (%016llX %s, %s%s) to HOME on %s!%s%s",
+                     hres.name[0] ? hres.name : "Game",
+                     (unsigned long long)hres.app_id,
+                     hres.display_version[0] ? hres.display_version : "v0",
+                     sz, dlc_note, actual_where,
+                     bl_note[0] ? " " : "", bl_note);
+        }
+        app_log("USB Direct Stream (Switch 1) -> %s: %s", actual_where, out_msg);
         goto done;
     }
 
@@ -1726,6 +1832,7 @@ bool ov_nup_is_dump_name(const char *name) {
 }
 bool ov_nup_init(OvNupState *st) { memset(st, 0, sizeof(*st)); st->engine_ready = true; st->keys_present = true; return true; }
 void ov_nup_exit(void) {}
+bool ov_nup_refresh_keys(OvNupState *st, bool force) { (void)st; (void)force; return false; }
 void ov_nup_scan(OvNupState *st, bool user_mounted) { (void)st; (void)user_mounted; }
 void ov_nup_preflight(const OvNupState *st, const char *p, OvPreflight *out) {
     (void)st;

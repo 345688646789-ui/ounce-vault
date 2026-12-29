@@ -32,7 +32,9 @@ from mtp_engine import (
     MtpIntegrityError,
     MtpUsbBusyError,
     MOVE_UNSUPPORTED_MSG,
+    DIRECT_INSTALL_EXTS,
     ROOT_PARENT,
+    is_direct_install_name,
     release_macos_ptpcamera,
 )
 
@@ -436,10 +438,10 @@ class AppController:
         if not self.client.connected:
             raise MtpError("Switch 2 не подключён")
         if not local_paths:
-            raise MtpError("Не выбраны .nup файлы для прямой установки")
+            raise MtpError("Не выбраны файлы игр (.nup/.nsp/.nsz/.xci/.xcz) для прямой установки")
         for p in local_paths:
-            if not os.path.isfile(p) or not p.lower().endswith(".nup"):
-                raise MtpError(f"Прямая установка поддерживает только файлы .nup: {os.path.basename(p)}")
+            if not os.path.isfile(p) or not is_direct_install_name(p):
+                raise MtpError(f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz: {os.path.basename(p)}")
         st_stream = _find_direct_storage(self.client.get_storages(), target)
         if st_stream is None:
             raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
@@ -575,8 +577,8 @@ class AppController:
             raise MtpError("Switch 2 не подключён")
         if direct:
             target = normalize_direct_target(target)
-            if not name.lower().endswith(".nup"):
-                raise MtpError(f"Прямая установка поддерживает только файлы .nup: {name}")
+            if not is_direct_install_name(name):
+                raise MtpError(f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz: {name}")
             st_stream = _find_direct_storage(self.client.get_storages(), target)
             if st_stream is None:
                 raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
@@ -1271,14 +1273,14 @@ def is_root_user_nand_storage(st: Any) -> bool:
     desc = (getattr(st, "description", "") or "").lower()
     vol = (getattr(st, "volume_label", "") or "").lower()
     blob = desc + " " + vol
-    if "direct nup" in blob:
+    if "direct nup" in blob or "direct game" in blob or "direct install" in blob:
         return False
     return "root user nand" in blob or "user:/" in blob
 
 
 def is_stream_storage_desc(desc: str) -> bool:
     d = (desc or "").lower()
-    return "direct nup" in d or ("stream" in d and "nup" in d)
+    return "direct nup" in d or "direct game" in d or "direct install" in d or ("stream" in d and ("nup" in d or "game" in d or "install" in d))
 
 
 SD_DIRECT_MISSING = (

@@ -135,7 +135,7 @@ typedef struct {
     bool           nand_home_ready;
     uint64_t       nand_home_free;
     bool           keys_present;
-    char           keys_path[128];
+    char           keys_path[512];
     bool           journal_pending;
     char           journal_summary[160];
     OvNupSigStatus sig_status;
@@ -163,6 +163,8 @@ bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
 bool ov_nup_home_free_for(bool to_sd, uint64_t *out_free);
 bool ov_nup_init(OvNupState *st);
 void ov_nup_exit(void);
+/* Re-run live key discovery and update encrypted game entries if the keys changed. */
+bool ov_nup_refresh_keys(OvNupState *st, bool force);
 void ov_nup_scan(OvNupState *st, bool user_mounted);
 void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *out);
 bool ov_nup_deploy_plugin(OvNupState *st, char *msg, size_t msgn);

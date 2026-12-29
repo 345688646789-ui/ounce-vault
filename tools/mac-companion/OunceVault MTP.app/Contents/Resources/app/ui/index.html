@@ -327,14 +327,14 @@
       <div class="pane-foot">
         <span class="sel-info" id="macSelInfo">Выберите файлы (⌘/Shift для нескольких)</span>
         <div style="display:flex;gap:8px;align-items:center">
-          <div id="directDropZone" class="direct-drop" title="Перетащите сюда .nup из Finder / с Рабочего стола для прямой установки в HOME">
-            <button id="btnDirectInstall" class="subtle" onclick="directInstallSelected()" disabled title="Прямой стрим .nup в HOME (NAND) без копирования на SD/project_spider">⚡ Direct Install .nup</button>
+          <div id="directDropZone" class="direct-drop" title="Перетащите сюда .nup/.nsp/.nsz/.xci/.xcz из Finder для прямой установки в HOME">
+            <button id="btnDirectInstall" class="subtle" onclick="directInstallSelected()" disabled title="Прямой стрим .nup в HOME (NAND) без копирования на SD/project_spider">⚡ Direct Install</button>
             <div class="direct-target" id="directTargetToggle" role="radiogroup" aria-label="Куда ставить .nup" title="Куда ставить игру: во внутреннюю память или на SD-карту (игра появится на экране HOME в обоих случаях)">
               <button type="button" id="directTargetNand" data-target="nand" class="active" role="radio" aria-checked="true">NAND (внутренняя)</button>
               <button type="button" id="directTargetSd" data-target="sd" role="radio" aria-checked="false">SD-карта (HOME)</button>
             </div>
             <span class="direct-target-space" id="directTargetSpace"></span>
-            <span class="drop-hint">или перетащите .nup сюда</span>
+            <span class="drop-hint">или перетащите .nup/.nsp/.nsz/.xci/.xcz сюда</span>
           </div>
           <button id="btnUpload" class="primary" onclick="uploadSelected()" disabled>Загрузить на Switch →</button>
         </div>
@@ -918,7 +918,7 @@ function renderSwList() {
 
 async function uploadSelected() { await uploadPaths([...macSelected]); }
 async function directInstallSelected() {
-  const paths = [...macSelected].filter(p => p.toLowerCase().endsWith(".nup"));
+  const paths = [...macSelected].filter(p => /\.(nup|nsp|nsz|xci|xcz)$/i.test(p));
   if (!swConnected || !paths.length) return;
   if (directTargetStorageId() === null) {
     showBanner(directTarget === "sd"
@@ -932,7 +932,7 @@ async function directInstallSelected() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ local_paths: paths, target: directTarget }),
     });
-    showBanner("Запущена прямая установка .nup в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
+    showBanner("Запущена прямая установка игры в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
   } catch (e) { showBanner(e.message, "err"); }
 }
 async function uploadPaths(paths) {
@@ -1393,7 +1393,7 @@ function showDropOverlay(direct) {
   document.getElementById("dropOverlayText").textContent = !swConnected
     ? "Switch 2 не подключён — сначала нажмите «Подключить Switch 2»"
     : (direct
-      ? "Отпустите .nup — начнётся Direct Install в HOME"
+      ? "Отпустите игру (.nup/.nsp/.nsz/.xci/.xcz) — начнётся Direct Install в HOME"
       : "Отпустите файлы — они сразу загрузятся в открытую папку Switch 2");
   ov.classList.add("show");
 }
@@ -1477,9 +1477,9 @@ function setupExternalDrop() {
     clearDropHighlights();
     try {
       const paths = JSON.parse(ev.dataTransfer.getData("text/plain") || "[]");
-      const nups = (Array.isArray(paths) ? paths : []).filter(function(p) { return /\.nup$/i.test(p); });
+      const nups = (Array.isArray(paths) ? paths : []).filter(function(p) { return /\.(nup|nsp|nsz|xci|xcz)$/i.test(p); });
       if (!swConnected) { showBanner("Switch 2 не подключён.", "err"); return; }
-      if (!nups.length) { showBanner("Direct Install принимает только файлы .nup.", "err"); return; }
+      if (!nups.length) { showBanner("Direct Install принимает файлы .nup, .nsp, .nsz, .xci, .xcz.", "err"); return; }
       directInstallPaths(nups);
     } catch (_) {}
   });
@@ -1586,8 +1586,8 @@ async function handleExternalDrop(snap, target) {
   }
 
   if (target === "direct") {
-    const nups = items.files.filter(function(x) { return /\.nup$/i.test(x.file.name); });
-    const others = items.files.filter(function(x) { return !/\.nup$/i.test(x.file.name); });
+    const nups = items.files.filter(function(x) { return /\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name); });
+    const others = items.files.filter(function(x) { return !/\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name); });
     if (nups.length && directTargetStorageId() !== null) {
       await streamDroppedFiles({ files: nups, dirs: [] }, true);
       if (others.length || items.dirs.length) {
@@ -1665,7 +1665,7 @@ async function streamDroppedFiles(items, direct) {
         await putStream(x.file, q);
         done++;
       }
-      showBanner(done === 1 ? "Прямая установка .nup завершена." : ("Прямая установка завершена: " + done + " .nup."), "ok");
+      showBanner(done === 1 ? "Прямая установка игры завершена." : ("Прямая установка завершена: " + done + " .nup."), "ok");
     } else {
       if (swStorageId === null) throw new Error("Не выбрано хранилище Switch 2");
       const sid = swStorageId;
@@ -1699,7 +1699,7 @@ async function directInstallPaths(paths) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ local_paths: paths, target: directTarget }),
     });
-    showBanner("Запущена прямая установка .nup в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
+    showBanner("Запущена прямая установка игры в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
   } catch (e) { showBanner(e.message, "err"); }
 }
 
@@ -1716,7 +1716,7 @@ function ovNativeBaseName(p) {
 }
 
 function ovNativeIsNup(p) {
-  return /\.nup$/i.test(ovNativeBaseName(p));
+  return /\.(nup|nsp|nsz|xci|xcz)$/i.test(ovNativeBaseName(p));
 }
 
 // True when the CSS viewport point (x, y) is inside the "Direct Install .nup" zone.
@@ -1903,7 +1903,7 @@ function updateButtons() {
   const btnUp = document.getElementById("btnUpload");
   btnUp.disabled = !(swConnected && macSelected.size > 0);
   btnUp.textContent = macSelected.size > 1 ? ("Загрузить на Switch (" + macSelected.size + ") →") : "Загрузить на Switch →";
-  const hasNup = [...macSelected].some(p => p.toLowerCase().endsWith(".nup"));
+  const hasNup = [...macSelected].some(p => /\.(nup|nsp|nsz|xci|xcz)$/i.test(p));
   const btnDi = document.getElementById("btnDirectInstall");
   if (btnDi) btnDi.disabled = !(swConnected && directTargetStorageId() !== null && hasNup);
   const btnBk = document.getElementById("btnBackupSd");

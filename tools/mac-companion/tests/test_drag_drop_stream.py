@@ -205,7 +205,7 @@ class TestStreamUploadEndpoint(unittest.TestCase):
         self.assertEqual(self.fx.tr.last_prop_list_size, total)
 
     def test_direct_install_rejects_non_nup(self):
-        st, res = self.fx.put_stream({"name": "game.nsp", "direct": 1}, [b"abc"])
+        st, res = self.fx.put_stream({"name": "notes.txt", "direct": 1}, [b"abc"])
         self.assertEqual(st, 400)
         self.assertIn(".nup", res["error"])
 

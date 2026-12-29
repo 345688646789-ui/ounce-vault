@@ -1,4 +1,5 @@
 #include "ov_fwd.h"
+#include "ov_keyscan.h"
 #include "nsp_core.h"
 #include "embedded_loader.h"
 #include "ov_blacklist.h"
@@ -656,7 +657,10 @@ bool ov_fwd_build_and_install(OvFwdState *fs, const OvFwdApp *a, const OvFwdOpti
     }
 
     // Step 2: Install verified forwarder .nsp directly to Switch 2 HOME (NAND)
-    if (!keys_path || !keys_path[0]) {
+    char live_keys[OV_KEYSCAN_PATH_MAX];
+    ov_keyscan_find(live_keys, sizeof(live_keys), SS_ROOT);
+    keys_path = live_keys;
+    if (!keys_path[0]) {
         snprintf(out_msg, msgn,
                  "Built .nsp at %s, but SD:/switch/prod.keys is missing (required to encrypt NCA headers for HOME).",
                  nsp_fs);

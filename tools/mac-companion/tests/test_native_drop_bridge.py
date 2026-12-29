@@ -299,11 +299,11 @@ class TestNativeDropBridge(unittest.TestCase):
         self.assertEqual(o["storage_id"], STREAM_SID)
 
     def test_non_nup_on_direct_zone_uploads_to_open_folder(self):
-        p = self.make_file("native_not_nup.nsp", b"nsp")
+        p = self.make_file("native_not_game.txt", b"nsp")
         x, y = self.zone_center()
         res = self.native_drop([p], x, y)
         self.assertEqual(res["action"], "upload", res)
-        o = self.wait_obj("native_not_nup.nsp")
+        o = self.wait_obj("native_not_game.txt")
         self.assertIsNotNone(o)
         self.assertNotEqual(o["storage_id"], STREAM_SID)
 

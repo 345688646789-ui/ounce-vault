@@ -1,4 +1,5 @@
 #include "ov_fs.h"
+#include "ov_keyscan.h"
 #include "ov_gfx.h"
 #include "ov_mtp.h"
 #include "ov_safety.h"
@@ -358,8 +359,13 @@ static void fwd_pump(void *ctx, int pct, const char *stage) {
     music_hotkey(padGetButtonsDown(g_pad));
 }
 
+static void refresh_live_keys(V2State *v, bool force) {
+    if (ov_nup_refresh_keys(&v->nup, force)) ov_icons_invalidate_all();
+}
+
 static void prepare_fwd_confirm(V2State *v, const OvFwdApp *app) {
     if (!app) return;
+    refresh_live_keys(v, false);
     OvFwdApp app_copy = *app; // Copy first! app may point into v->fwd.apps[]
     if (!v->fwd.scanned || v->fwd.donor_count == 0) ov_fwd_rescan_donors(&v->fwd);
     v->pending_fwd_app = app_copy;
@@ -375,6 +381,7 @@ static void prepare_fwd_confirm(V2State *v, const OvFwdApp *app) {
 }
 
 static void do_fwd_install(V2State *v) {
+    refresh_live_keys(v, false);
     const OvDonor *dn = (v->fwd.donor_count > 0 && v->fwd.donor_sel >= 0 && v->fwd.donor_sel < v->fwd.donor_count)
                             ? &v->fwd.donors[v->fwd.donor_sel] : NULL;
     v->pending_fwd_opts.install_to_home = (dn && dn->sw2 && dn->has_codeinfo && v->nup.keys_present);
@@ -504,6 +511,7 @@ static int count_queued_dumps(const OvNupState *ns) {
 }
 
 static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it) {
+    refresh_live_keys(v, false);
     v->pending_is_queue = false;
     v->pending_queue_count = 0;
     v->pending_auto_delete = false;
@@ -520,6 +528,7 @@ static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it) {
 }
 
 static void prepare_nup_queue_confirm(V2State *v) {
+    refresh_live_keys(v, false);
     v->pending_is_queue = true;
     v->pending_auto_delete = false;
     v->pending_queue_count = 0;
@@ -931,6 +940,7 @@ static void files_action(V2State *v, u64 kdown) {
                     v->pending_is_queue = false;
                     v->pending_auto_delete = false;
                     OvDumpFormat fmt = ov_nup_format_from_name(e->name);
+                    refresh_live_keys(v, false);
                     snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "%.511s", full);
                     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "%.127s", e->name);
                     v->pending_nup_tid = 0;
@@ -1278,6 +1288,24 @@ int main(int argc, char *argv[]) {
 
         if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
 
+        {
+            static unsigned seen_keys_generation;
+            unsigned generation = ov_keyscan_generation();
+            if (generation != seen_keys_generation && v.modal != V2_MODAL_PROGRESS &&
+                !(v.usb_running && ov_mtp_is_stream_busy())) {
+                seen_keys_generation = generation;
+                refresh_live_keys(&v, true);
+                if (v.modal == V2_MODAL_CONFIRM_NUP_INSTALL && !v.pending_is_queue) {
+                    ov_nup_preflight_target(&v.nup, v.pending_nup_path, v.install_to_sd, &v.pending_pf);
+                    v.pending_nup_keys_missing = v.pending_pf.needs_keys && !v.pending_pf.keys_ok;
+                } else if (v.modal == V2_MODAL_CONFIRM_FWD_INSTALL) {
+                    const OvDonor *dn = (v.fwd.donor_count > 0 && v.fwd.donor_sel >= 0 && v.fwd.donor_sel < v.fwd.donor_count)
+                                            ? &v.fwd.donors[v.fwd.donor_sel] : NULL;
+                    v.pending_fwd_opts.install_to_home = (dn && dn->sw2 && dn->has_codeinfo && v.nup.keys_present);
+                }
+            }
+        }
+
         if (kdown & HidNpadButton_Plus) {
             if (v.tab == V2_TAB_USB && v.usb_running && ov_mtp_is_stream_busy()) {
                 show_toast(&v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
@@ -1468,6 +1496,9 @@ int main(int argc, char *argv[]) {
             continue;
         }
         if (v.modal == V2_MODAL_COVER) {
+            if (((kdown & HidNpadButton_A) && v.cover.count > 0) ||
+                ((kdown & HidNpadButton_X) && v.cover.has_backup))
+                refresh_live_keys(&v, false);
             if (kdown & HidNpadButton_B) {
                 v.modal = V2_MODAL_NONE;
             } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
@@ -1484,6 +1515,7 @@ int main(int argc, char *argv[]) {
                 uint64_t aid = v.cover.app_id;
                 char tname[128];
                 snprintf(tname, sizeof(tname), "%.127s", v.cover.title_name);
+                refresh_live_keys(&v, false);
                 ov_cover_scan(&v.cover, aid, tname, v.fs.user_info.mounted);
                 show_toast(&v, "Rescanned cover folders", ov_rgb(0x6F, 0xA8, 0x9B));
             } else if ((kdown & HidNpadButton_A) && v.cover.count > 0 && v.nup.keys_present) {
@@ -1777,6 +1809,7 @@ int main(int argc, char *argv[]) {
                     v.modal = V2_MODAL_INFO;
                 } else if ((kdown & HidNpadButton_ZR) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
                     OvNupItem *it = &v.nup.items[v.nup_sel];
+                    if (!it->queued) refresh_live_keys(&v, false);
                     if (!it->valid || it->keys_missing) {
                         show_toast(&v, "Cannot queue invalid or key-locked dump", ov_rgb(0xD9, 0x6B, 0x6B));
                     } else {

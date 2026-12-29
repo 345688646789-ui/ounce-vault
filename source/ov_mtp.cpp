@@ -1,4 +1,5 @@
 #include "ov_mtp.h"
+#include "ov_keyscan.h"
 extern "C" void app_log(const char *fmt, ...);
 #include "ov_fs.h"
 #include "ov_safety.h"
@@ -327,7 +328,11 @@ public:
         if (!MakeSafePath(path, safe, sizeof(safe)) || IsRoot(safe)) return kErrBadPath;
         if (mtp_protected("user:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
-        return fsFsDeleteFile(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteFile(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify(safe);
+            return key_rc;
+        }
     }
 
     Result RenameFile(const char *old_path, const char *new_path) override {
@@ -343,7 +348,14 @@ public:
           } }
         m_sha_cache.InvalidateIf(safe_old);
         m_sha_cache.InvalidateIf(safe_new);
-        return fsFsRenameFile(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameFile(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) {
+                ov_keyscan_notify(safe_old);
+                ov_keyscan_notify(safe_new);
+            }
+            return key_rc;
+        }
     }
 
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
@@ -379,6 +391,7 @@ public:
 
     void CloseFile(FsFile *file) override {
         fsFileClose(file);
+        if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
     }
 
@@ -399,7 +412,11 @@ public:
         // NEVER allow deleting /project_spider root itself!
         if (!MakeSafePath(path, safe, sizeof(safe)) || IsRoot(safe)) return kErrBadPath;
         if (mtp_protected("user:", safe, "DeleteObject (folder)")) return kErrAccessDenied;
-        return fsFsDeleteDirectoryRecursively(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteDirectoryRecursively(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result RenameDirectory(const char *old_path, const char *new_path) override {
@@ -407,7 +424,11 @@ public:
         if (!MakeSafePath(old_path, safe_old, sizeof(safe_old)) || IsRoot(safe_old)) return kErrBadPath;
         if (!MakeSafePath(new_path, safe_new, sizeof(safe_new)) || IsRoot(safe_new)) return kErrBadPath;
         if (mtp_protected("user:", safe_old, "MoveObject/Rename (folder)")) return kErrAccessDenied;
-        return fsFsRenameDirectory(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameDirectory(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result OpenDirectory(const char *path, u32 mode, FsDir *out_dir) override {
@@ -522,7 +543,11 @@ public:
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
         if (mtp_protected("sdmc:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
-        return fsFsDeleteFile(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteFile(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify(safe);
+            return key_rc;
+        }
     }
 
     Result RenameFile(const char *old_path, const char *new_path) override {
@@ -538,7 +563,14 @@ public:
           } }
         m_sha_cache.InvalidateIf(safe_old);
         m_sha_cache.InvalidateIf(safe_new);
-        return fsFsRenameFile(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameFile(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) {
+                ov_keyscan_notify(safe_old);
+                ov_keyscan_notify(safe_new);
+            }
+            return key_rc;
+        }
     }
 
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
@@ -574,6 +606,7 @@ public:
 
     void CloseFile(FsFile *file) override {
         fsFileClose(file);
+        if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
     }
 
@@ -593,7 +626,11 @@ public:
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
         if (mtp_protected("sdmc:", safe, "DeleteObject (folder)")) return kErrAccessDenied;
-        return fsFsDeleteDirectoryRecursively(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteDirectoryRecursively(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result RenameDirectory(const char *old_path, const char *new_path) override {
@@ -601,7 +638,11 @@ public:
         if (!MakeSafePath(old_path, safe_old, sizeof(safe_old))) return kErrBadPath;
         if (!MakeSafePath(new_path, safe_new, sizeof(safe_new))) return kErrBadPath;
         if (mtp_protected("sdmc:", safe_old, "MoveObject/Rename (folder)")) return kErrAccessDenied;
-        return fsFsRenameDirectory(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameDirectory(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result OpenDirectory(const char *path, u32 mode, FsDir *out_dir) override {
@@ -709,7 +750,11 @@ public:
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
         if (mtp_protected("user:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
-        return fsFsDeleteFile(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteFile(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify(safe);
+            return key_rc;
+        }
     }
 
     Result RenameFile(const char *old_path, const char *new_path) override {
@@ -725,7 +770,14 @@ public:
           } }
         m_sha_cache.InvalidateIf(safe_old);
         m_sha_cache.InvalidateIf(safe_new);
-        return fsFsRenameFile(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameFile(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) {
+                ov_keyscan_notify(safe_old);
+                ov_keyscan_notify(safe_new);
+            }
+            return key_rc;
+        }
     }
 
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
@@ -761,6 +813,7 @@ public:
 
     void CloseFile(FsFile *file) override {
         fsFileClose(file);
+        if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
     }
 
@@ -780,7 +833,11 @@ public:
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
         if (mtp_protected("user:", safe, "DeleteObject (folder)")) return kErrAccessDenied;
-        return fsFsDeleteDirectoryRecursively(m_fs, safe);
+        {
+            Result key_rc = fsFsDeleteDirectoryRecursively(m_fs, safe);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result RenameDirectory(const char *old_path, const char *new_path) override {
@@ -788,7 +845,11 @@ public:
         if (!MakeSafePath(old_path, safe_old, sizeof(safe_old))) return kErrBadPath;
         if (!MakeSafePath(new_path, safe_new, sizeof(safe_new))) return kErrBadPath;
         if (mtp_protected("user:", safe_old, "MoveObject/Rename (folder)")) return kErrAccessDenied;
-        return fsFsRenameDirectory(m_fs, safe_old, safe_new);
+        {
+            Result key_rc = fsFsRenameDirectory(m_fs, safe_old, safe_new);
+            if (R_SUCCEEDED(key_rc)) ov_keyscan_notify_tree();
+            return key_rc;
+        }
     }
 
     Result OpenDirectory(const char *path, u32 mode, FsDir *out_dir) override {
@@ -869,7 +930,7 @@ class FsNupStream final : public haze::FileSystemProxyImpl {
 public:
     static constexpr const char *kResumeJsonName = ".ov_resume.json";
     static constexpr const char *kTrailerBinName = ".ov_nup_trailer.bin";
-    static constexpr size_t kTrailerMaxWireBytes = NUP_STREAM_PRELOAD_MAX_BYTES + 4096u;
+    static constexpr size_t kTrailerMaxWireBytes = NUP_STREAM_PRELOAD_MAX_BYTES + 8192u;
 
     explicit FsNupStream(bool to_sd = false) : m_to_sd(to_sd) {}
 #ifdef OV_MTP_HOST_TEST
@@ -879,7 +940,7 @@ public:
 
     const char *GetName() const override { return m_to_sd ? "streamsd:" : "stream:"; }
     const char *GetDisplayName() const override {
-        return m_to_sd ? "4: Direct NUP Install (SD Card)" : "3: Direct NUP Install (NAND)";
+        return m_to_sd ? "4: Direct Game Install (SD Card)" : "3: Direct Game Install (NAND)";
     }
     bool MultiThreadTransfer(s64, bool) override { return false; }
 
@@ -931,8 +992,10 @@ public:
             m_pending_trailer_nup_size = 0;
             return 0;
         }
-                const char *dot = std::strrchr(rel, '.');
-        if (!dot || strcasecmp(dot, ".nup") != 0) return kErrBadPath;
+        const char *dot = std::strrchr(rel, '.');
+        if (!dot || (strcasecmp(dot, ".nup") != 0 && strcasecmp(dot, ".nsp") != 0 &&
+                     strcasecmp(dot, ".nsz") != 0 && strcasecmp(dot, ".xci") != 0 &&
+                     strcasecmp(dot, ".xcz") != 0)) return kErrBadPath;
         if (m_job) {
             if (m_paused && strcasecmp(rel, m_job->filename) == 0 && !nup_stream_failed(&m_job->stream)) {
                 std::snprintf(m_pending_name, sizeof(m_pending_name), "%.159s", rel);
@@ -1028,7 +1091,7 @@ public:
         std::memset(job, 0, sizeof(*job));
         std::snprintf(job->filename, sizeof(job->filename), "%.159s", rel);
         job->to_sd = m_to_sd;
-        app_log("MTP stream: receiving %s for Direct NUP Install -> %s", job->filename,
+        app_log("MTP stream: receiving %s for Direct Game Install -> %s", job->filename,
                 m_to_sd ? "SD Card (HOME)" : "System Memory (NAND)");
         nup_stream_init(&job->stream, job->filename, m_pending_size);
         if (!m_pending_trailer.empty() &&

@@ -452,6 +452,90 @@ static void test_trailer_toc_preseeded_single_pass(void) {
     nup_stream_destroy(&s);
 }
 
+
+static void test_sw1_256_preload_slices(void) {
+    NupStream s;
+    nup_stream_init(&s, "SuperGame.xci", 128ull * 1024 * 1024);
+    CHECK(s.non_nup == true, "sw1: .xci auto-detected as non_nup");
+
+    uint8_t buf[64];
+    int accepted = 0;
+    for (uint32_t i = 0; i < 200; i++) {
+        memset(buf, (int)(i & 0xFF), sizeof(buf));
+        if (nup_stream_preload(&s, (uint64_t)i * 4096ull, buf, sizeof(buf))) accepted++;
+    }
+    CHECK(accepted == 200, "sw1: 200 preload slices accepted (exceeds legacy 16-slice limit)");
+
+    uint8_t got[64];
+    int all_ok = 1;
+    for (uint32_t i = 0; i < 200; i++) {
+        if (nup_stream_read(&s, (uint64_t)i * 4096ull, got, sizeof(got)) != 0 || got[0] != (uint8_t)(i & 0xFF)) {
+            all_ok = 0;
+            break;
+        }
+    }
+    CHECK(all_ok, "sw1: all 200 preload slices read back accurately at byte 0");
+    nup_stream_destroy(&s);
+}
+
+static void test_sw1_failfast_unpreloaded_metadata(void) {
+    const uint64_t total = 80ull * 1024 * 1024;
+    NupStream s;
+    nup_stream_init(&s, "BigGame.nsp", total);
+    CHECK(s.non_nup == true, "sw1 failfast: .nsp auto-detected as non_nup");
+
+    /* Producer feeds first 64 KiB (PFS0 header, not NUP\x01) */
+    uint8_t pfs[64 * 1024];
+    memset(pfs, 0, sizeof(pfs));
+    memcpy(pfs, "PFS0", 4);
+    CHECK(nup_stream_write(&s, 0, pfs, sizeof(pfs)) == 0,
+          "sw1 failfast: PFS0 header write accepted without NUP\x01 check");
+
+    /* Consumer attempts unpreloaded jump past 64 MiB while !prepared -> must fail fast */
+    uint8_t tmp[64];
+    int rc = nup_stream_read(&s, 72ull * 1024 * 1024, tmp, sizeof(tmp));
+    const char *err = nup_stream_error(&s);
+    CHECK(rc != 0 && nup_stream_failed(&s), "sw1 failfast: unpreloaded jump > 64 MiB fails fast");
+    CHECK(err && strstr(err, "Switch 1") != NULL && strstr(err, "OunceVault MTP") != NULL,
+          "sw1 failfast: error message mentions Switch 1 and OunceVault MTP companion");
+    nup_stream_destroy(&s);
+}
+
+static void test_sw1_offset_sorted_forward_stream(void) {
+    const uint64_t total = 72ull * 1024 * 1024;
+    const uint64_t tail_off = 70ull * 1024 * 1024;
+    const size_t tail_sz = 4096;
+
+    uint8_t tail_meta[4096];
+    fill(tail_meta, tail_off, tail_sz);
+
+    NupStream s;
+    nup_stream_init(&s, "Zelda.nsz", total);
+    CHECK(nup_stream_preload(&s, tail_off, tail_meta, tail_sz), "sw1 forward: tail CNMT preload accepted");
+
+    pthread_t th;
+    Prod p = {&s, total, 0, 0, 1};
+    pthread_create(&th, NULL, producer, &p);
+
+    /* Read preloaded tail CNMT at byte 0 without advancing read_pos */
+    uint8_t got_tail[4096];
+    CHECK(nup_stream_read(&s, tail_off, got_tail, tail_sz) == 0 && memcmp(got_tail, tail_meta, tail_sz) == 0,
+          "sw1 forward: tail CNMT served from preload at byte 0");
+
+    /* Mark stream prepared (just like sw1_stream_on_prepared after pkg_open) */
+    nup_stream_mark_prepared(&s);
+    CHECK(s.prepared == true, "sw1 forward: nup_stream_mark_prepared sets prepared=true");
+
+    /* Read sorted NCA offsets forward across >64 MiB jump */
+    CHECK(read_matches(&s, 0x1000, 64 * 1024), "sw1 forward: NCA #1 at 0x1000 matches");
+    CHECK(read_matches(&s, 68ull * 1024 * 1024, 1024 * 1024), "sw1 forward: NCA #2 at 68 MiB matches after prepared skip");
+
+    nup_stream_drain(&s);
+    pthread_join(th, NULL);
+    CHECK(p.rc == 0 && !nup_stream_failed(&s), "sw1 forward: producer finished cleanly");
+    nup_stream_destroy(&s);
+}
+
 int main(void) {
     test_unknown_then_large_declared();
     test_over_1gib_sequential_and_backward();
@@ -462,6 +546,9 @@ int main(void) {
     test_pause_resume_and_sha256();
     test_trailer_toc_failfast_without_preload();
     test_trailer_toc_preseeded_single_pass();
+    test_sw1_256_preload_slices();
+    test_sw1_failfast_unpreloaded_metadata();
+    test_sw1_offset_sorted_forward_stream();
     printf(fails ? "FAILED %d\n" : "ALL PASSED\n", fails);
     return fails ? 1 : 0;
 }

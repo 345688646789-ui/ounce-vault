@@ -15,6 +15,7 @@ from mtp_engine import (
     MtpClient,
     MtpError,
     ROOT_PARENT,
+    is_direct_install_name,
     release_macos_ptpcamera,
 )
 
@@ -107,7 +108,7 @@ def main(argv=None) -> int:
     p_ls.add_argument("path", nargs="?", default="/", help="Путь на Switch (по умолчанию /)")
     p_ls.add_argument("-s", "--storage", default="1", help="Хранилище: 1/nand, 2/sd или ID")
 
-    p_di = sub.add_parser("direct-install", help="Прямая установка .nup по USB-C в HOME без копии на SD/NAND")
+    p_di = sub.add_parser("direct-install", help="Прямая установка .nup/.nsp/.nsz/.xci/.xcz по USB-C в HOME без копии на SD/NAND")
     p_di.add_argument("nup_path", help="Локальный .nup файл на Mac")
 
     p_push = sub.add_parser("push", help="Загрузить файл или папку с Mac на Switch 2")
@@ -154,8 +155,8 @@ def main(argv=None) -> int:
                 tag = "<DIR>" if e.is_folder else fmt_size(e.size).rjust(10)
                 print(f"{tag:>10}  {e.name}")
         elif args.cmd == "direct-install":
-            if not os.path.isfile(args.nup_path) or not args.nup_path.lower().endswith(".nup"):
-                raise MtpError("Укажите существующий .nup файл для прямой установки")
+            if not os.path.isfile(args.nup_path) or not is_direct_install_name(args.nup_path):
+                raise MtpError("Укажите существующий файл .nup/.nsp/.nsz/.xci/.xcz для прямой установки")
             sid = resolve_storage(client, "stream")
             name = os.path.basename(args.nup_path)
             client.send_direct_nup_resumable(sid, args.nup_path, remote_name=name, progress_cb=make_progress("Direct " + name))

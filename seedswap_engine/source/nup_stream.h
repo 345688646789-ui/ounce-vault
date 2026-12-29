@@ -28,7 +28,7 @@ extern "C" {
 /* Hard cap on the temporary spill file. */
 #define NUP_STREAM_SPILL_MAX (1ull * 1024 * 1024 * 1024)
 #define NUP_STREAM_PREFIX_MAX (256ull * 1024 * 1024)
-#define NUP_STREAM_PRELOAD_MAX_SLICES 16u
+#define NUP_STREAM_PRELOAD_MAX_SLICES 256u
 #define NUP_STREAM_PRELOAD_MAX_BYTES (64u * 1024 * 1024)
 #ifndef NUP_STREAM_TRAILER_FAILFAST_OFF
 #define NUP_STREAM_TRAILER_FAILFAST_OFF (64ull * 1024 * 1024)
@@ -88,6 +88,7 @@ typedef struct NupStream {
     size_t preload_count;
     size_t preload_bytes;
     bool header_checked;
+    bool non_nup;
 } NupStream;
 
 /* Unknown object size: no bound until the size is declared or the transfer ends. */
@@ -115,6 +116,10 @@ bool nup_stream_is_paused(NupStream *s);
 /* Pre-seed an arbitrary byte slice (e.g. a trailer/footer TOC) so nup_stream_read()
    can serve it immediately at byte 0 without advancing read_pos. */
 bool nup_stream_preload(NupStream *s, uint64_t off, const void *data, size_t len);
+/* Mark stream as a non-.nup container (e.g. Switch 1 .nsp/.nsz/.xci/.xcz). */
+void nup_stream_set_non_nup(NupStream *s, bool non_nup);
+/* Mark stream as prepared once metadata parsing is complete so large forward skips are allowed. */
+void nup_stream_mark_prepared(NupStream *s);
 
 #ifdef __cplusplus
 }

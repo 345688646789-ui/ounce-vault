@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 void app_log(const char *fmt, ...);
 
@@ -60,6 +61,13 @@ void nup_stream_init(NupStream *s, const char *name, uint64_t size) {
     s->sha_bytes = 0;
     s->paused = false;
     snprintf(s->name, sizeof(s->name), "%s", name ? name : "stream.nup");
+    {
+        const char *dot = strrchr(s->name, '.');
+        if (dot && (strcasecmp(dot, ".nsp") == 0 || strcasecmp(dot, ".nsz") == 0 ||
+                    strcasecmp(dot, ".xci") == 0 || strcasecmp(dot, ".xcz") == 0)) {
+            s->non_nup = true;
+        }
+    }
     s->size_known = size != 0 && size != NUP_STREAM_SIZE_UNKNOWN;
     s->size = s->size_known ? size : NUP_STREAM_SIZE_UNKNOWN;
     nup_stream_cleanup_stale();
@@ -373,7 +381,7 @@ static bool preload_covers_locked(const NupStream *s, uint64_t off, uint64_t len
 }
 
 static void check_trailer_failfast_locked(NupStream *s) {
-    if (s->header_checked || s->head_filled < 0x18 || s->failed) return;
+    if (s->non_nup || s->header_checked || s->head_filled < 0x18 || s->failed) return;
     s->header_checked = true;
     if (memcmp(s->head, "NUP\x01", 4) != 0) return;
     uint64_t toc_off = stream_rd64(s->head + 8);
@@ -420,6 +428,12 @@ bool nup_stream_preload(NupStream *s, uint64_t off, const void *data, size_t len
 
 static void cache_toc(NupStream *s, uint64_t off, const void *buf, size_t n) {
     if (off < 0x80) {
+        size_t take = n < 0x80 - off ? n : (size_t)(0x80 - off);
+        memcpy(s->head + off, buf, take);
+        if (off + take > s->head_filled) s->head_filled = (size_t)(off + take);
+    }
+    if (s->non_nup) return;
+    if (false) {
         size_t take = n < 0x80 - off ? n : (size_t)(0x80 - off);
         memcpy(s->head + off, buf, take);
         if (off + take > s->head_filled) s->head_filled = (size_t)(off + take);
@@ -583,7 +597,11 @@ int nup_stream_read(void *user, uint64_t off, void *buf, size_t n) {
                     if (!s->prepared && target - s->read_pos > NUP_STREAM_TRAILER_FAILFAST_OFF) {
                         app_log("MTP stream: unpreloaded metadata jump (off=%llu, read=%llu, len=%zu); failing fast",
                                 (unsigned long long)target, (unsigned long long)s->read_pos, n);
-                        fail_locked(s, "This .nup has its file table at the end of the file. Stream it with the OunceVault MTP companion app, or copy it to the SD card and install from there.");
+                        if (s->non_nup) {
+                            fail_locked(s, "This Switch 1 game has metadata near the end of the file. Stream it with the OunceVault MTP companion app, or copy it to user:/project_spider/ and install from the Games tab.");
+                        } else {
+                            fail_locked(s, "This .nup has its file table at the end of the file. Stream it with the OunceVault MTP companion app, or copy it to the SD card and install from there.");
+                        }
                         break;
                     }
                     if (target - s->read_pos > NUP_STREAM_SPILL_SKIP_MAX) s->long_skip = true;
@@ -739,4 +757,18 @@ bool nup_stream_is_paused(NupStream *s) {
     bool p = s->paused;
     mutexUnlock(&s->mutex);
     return p;
+}
+
+void nup_stream_set_non_nup(NupStream *s, bool non_nup) {
+    if (!s) return;
+    mutexLock(&s->mutex);
+    s->non_nup = non_nup;
+    mutexUnlock(&s->mutex);
+}
+
+void nup_stream_mark_prepared(NupStream *s) {
+    if (!s) return;
+    mutexLock(&s->mutex);
+    s->prepared = true;
+    mutexUnlock(&s->mutex);
 }

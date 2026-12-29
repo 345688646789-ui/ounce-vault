@@ -1,6 +1,7 @@
 // OunceVault — Bounded LRU Game Icon Cache (48x48 RGBA8888)
 // Decodes JPEG/PNG icons ONCE via vendored stb_image and evicts LRU entries on scroll.
 #include "ov_icons.h"
+#include "ov_keyscan.h"
 #include "stb_image.h"
 
 #include <math.h>
@@ -229,8 +230,10 @@ bool ov_icons_load_dump(const char *path, const char *keys_path) {
             }
             nup_close(nup);
         }
-    } else if (keys_path && keys_path[0]) {
-        char *keys = keys_read(keys_path);
+    } else {
+        char live_keys[OV_KEYSCAN_PATH_MAX];
+        ov_keyscan_find_passive(live_keys, sizeof(live_keys), SS_ROOT);
+        char *keys = live_keys[0] ? keys_read(live_keys) : NULL;
         if (keys) {
             Pkg *pkg = pkg_open(icon_vfs_read, f, (uint64_t)sz, keys, err, sizeof(err));
             memset(keys, 0, strlen(keys));

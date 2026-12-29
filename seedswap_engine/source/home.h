@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "util.h"
+#include "pkg.h"
 
 #define HOME_OLD_CODEINFO_DIR "/ns2jb-modloader/codeinfo"
 #define HOME_ICON_MAX 0x20000
@@ -75,3 +76,29 @@ bool home_title_on_home(uint64_t app, bool *files_sd);
 bool home_hide_update(uint64_t app, uint32_t version, char *err, size_t errn);
 int home_show_updates(char *err, size_t errn);
 bool home_updates_hidden(void);
+
+typedef enum {
+    HOME_STREAM_BASE = 0,
+    HOME_STREAM_UPDATE,
+    HOME_STREAM_DLC,
+} HomeStreamKind;
+
+/* Stream a Switch 1 package (.nsp/.nsz/.xci/.xcz) directly into HOME in one forward pass.
+   Auto-detects Base (+ optional bundled Update & bundled DLC), Standalone Update, or Standalone DLC. */
+bool home_stream_install(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path, const HomeTarget *t,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, HomeStreamKind *out_kind,
+                         char *err, size_t errn);
+bool home_install_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path, const HomeTarget *t,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, char *err, size_t errn);
+bool home_update_add_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                            const char *keys_path,
+                            void (*on_prepared)(void *), void *prep_ctx,
+                            ProgressFn cb, HomeInstall *out, char *err, size_t errn);
+bool home_dlc_add_stream(PkgReadFn read, void *user, uint64_t size, const char *name,
+                         const char *keys_path,
+                         void (*on_prepared)(void *), void *prep_ctx,
+                         ProgressFn cb, HomeInstall *out, char *err, size_t errn);

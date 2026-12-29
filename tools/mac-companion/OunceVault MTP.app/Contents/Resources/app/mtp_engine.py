@@ -73,7 +73,20 @@ NUP_TRAILER_FILENAME = ".ov_nup_trailer.bin"
 NUP_TRAILER_MAGIC = b"OVNUPTR1"
 NUP_TRAILER_THRESHOLD = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_TRAILER_FAILFAST_OFF)
 NUP_TRAILER_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_PRELOAD_MAX_BYTES)
-NUP_TRAILER_MAX_SLICES = 16
+NUP_TRAILER_MAX_SLICES = 256
+SW1_SMALL_NCA_MAX = 24 * 1024 * 1024  # 24 MiB: covers CNMT, Control, Legal, Manual, small DLC
+DIRECT_INSTALL_EXTS = (".nup", ".nsp", ".nsz", ".xci", ".xcz")
+SW1_STREAM_EXTS = (".nsp", ".nsz", ".xci", ".xcz")
+
+
+def is_direct_install_name(path_or_name: str) -> bool:
+    low = (path_or_name or "").lower()
+    return low.endswith(DIRECT_INSTALL_EXTS)
+
+
+def is_sw1_stream_name(path_or_name: str) -> bool:
+    low = (path_or_name or "").lower()
+    return low.endswith(SW1_STREAM_EXTS)
 
 
 def inspect_nup_trailer(
@@ -166,6 +179,253 @@ def inspect_nup_trailer(
         "toc_size": toc_size,
         "slices": len(slices),
         "payload": bytes(buf),
+    }
+
+
+def _pack_ovnuptr1(file_size: int, slices: List[Tuple[int, bytes]]) -> bytes:
+    buf = bytearray()
+    buf += NUP_TRAILER_MAGIC
+    buf += struct.pack("<QII", file_size, len(slices), 0)
+    for s_off, s_data in slices:
+        buf += struct.pack("<QQ", s_off, len(s_data))
+        buf += s_data
+    return bytes(buf)
+
+
+def _merge_slices(raw_slices: List[Tuple[int, bytes]]) -> List[Tuple[int, bytes]]:
+    """Sort and coalesce overlapping or adjacent byte slices."""
+    if not raw_slices:
+        return []
+    ordered = sorted(raw_slices, key=lambda x: (x[0], -len(x[1])))
+    merged: List[Tuple[int, bytes]] = []
+    for off, data in ordered:
+        if not data:
+            continue
+        if not merged:
+            merged.append((off, data))
+            continue
+        p_off, p_data = merged[-1]
+        p_end = p_off + len(p_data)
+        end = off + len(data)
+        if end <= p_end:
+            continue  # fully covered
+        if off <= p_end:
+            # overlap or adjacent: extend previous slice
+            merged[-1] = (p_off, p_data + data[p_end - off:])
+        else:
+            merged.append((off, data))
+    return merged
+
+
+def _parse_pfs0_entries(f, file_size: int) -> Tuple[List[Tuple[int, bytes]], List[Tuple[str, int, int]]]:
+    f.seek(0)
+    hdr = f.read(16)
+    if len(hdr) < 16 or hdr[:4] != b"PFS0":
+        return [], []
+    count, strsize = struct.unpack_from("<II", hdr, 4)
+    if count == 0 or count > 4096 or strsize > 4 * 1024 * 1024:
+        return [], []
+    hdr_total = 16 + 24 * count + strsize
+    if hdr_total > file_size:
+        return [], []
+    f.seek(0)
+    full_hdr = f.read(hdr_total)
+    if len(full_hdr) < hdr_total:
+        return [], []
+    str_base = 16 + 24 * count
+    entries: List[Tuple[str, int, int]] = []
+    for i in range(count):
+        rec = 16 + 24 * i
+        e_off, e_sz, name_at = struct.unpack_from("<QQI", full_hdr, rec)
+        if name_at >= strsize:
+            continue
+        nul = full_hdr.find(b"\x00", str_base + name_at, hdr_total)
+        if nul < 0:
+            nul = hdr_total
+        name = full_hdr[str_base + name_at:nul].decode("utf-8", errors="replace")
+        abs_off = hdr_total + e_off
+        if abs_off <= file_size and e_sz <= file_size - abs_off:
+            entries.append((name, abs_off, e_sz))
+    return [(0, full_hdr)], entries
+
+
+def _read_hfs0(f, off: int, file_size: int) -> Tuple[Optional[bytes], List[Tuple[str, int, int]]]:
+    if off < 0 or off + 16 > file_size:
+        return None, []
+    f.seek(off)
+    hdr = f.read(16)
+    if len(hdr) < 16 or hdr[:4] != b"HFS0":
+        return None, []
+    count, strsize = struct.unpack_from("<II", hdr, 4)
+    if count == 0 or count > 4096 or strsize > 4 * 1024 * 1024:
+        return None, []
+    hdr_total = 16 + 0x40 * count + strsize
+    if off + hdr_total > file_size:
+        return None, []
+    f.seek(off)
+    full_hdr = f.read(hdr_total)
+    if len(full_hdr) < hdr_total:
+        return None, []
+    str_base = 16 + 0x40 * count
+    entries: List[Tuple[str, int, int]] = []
+    for i in range(count):
+        rec = 16 + 0x40 * i
+        e_off, e_sz, name_at = struct.unpack_from("<QQI", full_hdr, rec)
+        if name_at >= strsize:
+            continue
+        nul = full_hdr.find(b"\x00", str_base + name_at, hdr_total)
+        if nul < 0:
+            nul = hdr_total
+        name = full_hdr[str_base + name_at:nul].decode("utf-8", errors="replace")
+        abs_off = off + hdr_total + e_off
+        if abs_off <= file_size and e_sz <= file_size - abs_off:
+            entries.append((name, abs_off, e_sz))
+    return full_hdr, entries
+
+
+def _parse_xci_entries(f, file_size: int) -> Tuple[List[Tuple[int, bytes]], List[Tuple[str, int, int]]]:
+    f.seek(0)
+    probe = f.read(min(file_size, 0x1200))
+    if len(probe) < 0x200:
+        return [], []
+    base = 0
+    if probe[0x100:0x104] == b"HEAD":
+        base = 0
+    elif len(probe) >= 0x1200 and probe[0x1100:0x1104] == b"HEAD":
+        base = 0x1000
+    else:
+        return [], []
+    head = probe[base:base + 0x200]
+    root_off = base + struct.unpack_from("<Q", head, 0x130)[0]
+    pre: List[Tuple[int, bytes]] = [(0, probe[:0x200])]
+    if base:
+        pre.append((base, head))
+    root_hdr, root_entries = _read_hfs0(f, root_off, file_size)
+    if root_hdr is None:
+        return [], []
+    pre.append((root_off, root_hdr))
+    sec_off = None
+    for name, e_off, _ in root_entries:
+        if name == "secure":
+            sec_off = e_off
+            break
+    if sec_off is None:
+        return [], []
+    sec_hdr, sec_entries = _read_hfs0(f, sec_off, file_size)
+    if sec_hdr is None:
+        return [], []
+    pre.append((sec_off, sec_hdr))
+    return pre, sec_entries
+
+
+def _ncz_header_size(f, off: int, sz: int) -> int:
+    """Return byte length at the start of an .ncz covering 0x4000 + NCZSECTN + optional NCZBLOCK."""
+    nca_plain = 0x4000
+    if sz <= nca_plain:
+        return sz
+    f.seek(off + nca_plain)
+    sh = f.read(16)
+    if len(sh) < 16 or sh[:8] != b"NCZSECTN":
+        return min(sz, nca_plain)
+    nsec = struct.unpack_from("<Q", sh, 8)[0]
+    if nsec == 0 or nsec > 100000:
+        return min(sz, nca_plain)
+    body = nca_plain + 16 + 0x40 * nsec
+    if body >= sz:
+        return sz
+    f.seek(off + body)
+    bh = f.read(24)
+    if len(bh) == 24 and bh[:8] == b"NCZBLOCK":
+        nblocks = struct.unpack_from("<I", bh, 12)[0]
+        end = body + 24 + 4 * nblocks
+        return min(sz, end)
+    return min(sz, body + 24)
+
+
+def inspect_sw1_preload(
+    local_path: str,
+    max_bytes: int = NUP_TRAILER_MAX_BYTES,
+    max_slices: int = NUP_TRAILER_MAX_SLICES,
+    small_nca_max: int = SW1_SMALL_NCA_MAX,
+) -> Optional[Dict[str, Any]]:
+    """
+    Inspect a local Switch 1 container (.nsp/.nsz/.xci/.xcz) without prod.keys and pack
+    its container headers, .tik files, NCA/NCZ headers, and small NCAs (Meta/Control/Legal/Manual/small DLC)
+    into an OVNUPTR1 payload for pre-seeding via .ov_nup_trailer.bin before single-pass USB-C streaming.
+    """
+    if not local_path or not is_sw1_stream_name(local_path) or not os.path.isfile(local_path):
+        return None
+    file_size = os.path.getsize(local_path)
+    if file_size < 0x20:
+        return None
+    low = local_path.lower()
+    is_xci = low.endswith((".xci", ".xcz"))
+
+    with open(local_path, "rb") as f:
+        if is_xci:
+            hdr_slices, entries = _parse_xci_entries(f, file_size)
+        else:
+            hdr_slices, entries = _parse_pfs0_entries(f, file_size)
+        if not entries:
+            return None
+
+        # Priority 1: container headers + all .tik + header of every .nca/.ncz
+        # Map by entry index so Priority 2 can upgrade a header slice to a full NCA slice.
+        slices_base: List[Tuple[int, bytes]] = list(hdr_slices)
+        used_bytes = sum(len(d) for _, d in slices_base)
+        entry_slices: Dict[int, Tuple[int, bytes]] = {}
+        small_candidates: List[Tuple[int, int, str, int, int]] = []  # (prio, sz, name, idx, off)
+
+        for idx, (name, off, sz) in enumerate(entries):
+            nl = name.lower()
+            if nl.endswith(".tik"):
+                want = min(sz, 64 * 1024)
+                if want > 0 and used_bytes + want <= max_bytes:
+                    f.seek(off)
+                    data = f.read(want)
+                    if len(data) == want:
+                        entry_slices[idx] = (off, data)
+                        used_bytes += want
+            elif nl.endswith(".nca") or nl.endswith(".ncz"):
+                hdr_len = _ncz_header_size(f, off, sz) if nl.endswith(".ncz") else min(sz, 0xC00)
+                hdr_len = min(hdr_len, max_bytes - used_bytes) if used_bytes < max_bytes else 0
+                if hdr_len > 0:
+                    f.seek(off)
+                    data = f.read(hdr_len)
+                    if len(data) == hdr_len:
+                        entry_slices[idx] = (off, data)
+                        used_bytes += hdr_len
+                if sz <= small_nca_max and sz > hdr_len:
+                    prio = 0 if ".cnmt." in nl else 1
+                    small_candidates.append((prio, sz, name, idx, off))
+
+        # Priority 2: upgrade small NCAs (.cnmt.nca first, then smallest NCAs: Control, Legal, Manual, DLC)
+        small_candidates.sort(key=lambda x: (x[0], x[1]))
+        for _, sz, _, idx, off in small_candidates:
+            prev_len = len(entry_slices[idx][1]) if idx in entry_slices else 0
+            extra = sz - prev_len
+            if extra <= 0 or used_bytes + extra > max_bytes:
+                continue
+            f.seek(off)
+            full_data = f.read(sz)
+            if len(full_data) == sz:
+                entry_slices[idx] = (off, full_data)
+                used_bytes += extra
+
+    merged = _merge_slices(slices_base + list(entry_slices.values()))
+    if len(merged) > max_slices:
+        # Keep container headers + first max_slices entries (always within cap)
+        merged = merged[:max_slices]
+    if not merged:
+        return None
+    total_slice_bytes = sum(len(d) for _, d in merged)
+    payload = _pack_ovnuptr1(file_size, merged)
+    return {
+        "file_size": file_size,
+        "slice_count": len(merged),
+        "total_slice_bytes": total_slice_bytes,
+        "entry_count": len(entries),
+        "payload": payload,
     }
 
 # Response Codes
@@ -272,7 +532,7 @@ class StorageInfo:
     def is_direct_nup_stream(self) -> bool:
         desc = (self.description or "").lower()
         vol = (self.volume_label or "").lower()
-        return ("direct nup" in desc) or ("stream" in desc and "nup" in desc) or ("stream" in vol)
+        return ("direct nup" in desc) or ("direct game" in desc) or ("direct install" in desc) or ("stream" in desc and ("nup" in desc or "game" in desc or "install" in desc)) or ("stream" in vol)
 
 
 def is_stream_storage(storage: StorageInfo) -> bool:
@@ -1614,7 +1874,7 @@ class MtpClient:
         (and any tail control records) as .ov_nup_trailer.bin on the Direct NUP storage
         so Switch 2 can parse the TOC at byte 0 and stream in a single forward pass.
         """
-        info = inspect_nup_trailer(local_path, threshold=threshold)
+        info = inspect_sw1_preload(local_path) if is_sw1_stream_name(local_path) else inspect_nup_trailer(local_path, threshold=threshold)
         if info is None:
             return None
         payload: bytes = info["payload"]
