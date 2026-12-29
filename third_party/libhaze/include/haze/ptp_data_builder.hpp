@@ -87,8 +87,11 @@ namespace haze {
                 R_RETURN(this->AddBuffer(bytes, sizeof(T)));
             }
 
-            Result AddDataHeader(PtpUsbBulkContainer &request, u32 data_size) {
-                R_TRY(this->Add<u32>(PtpUsbBulkHeaderLength + data_size));
+            Result AddDataHeader(PtpUsbBulkContainer &request, u64 data_size) {
+                const u32 wire_len = (data_size >= (0xFFFFFFFFULL - PtpUsbBulkHeaderLength))
+                    ? 0xFFFFFFFFu
+                    : static_cast<u32>(PtpUsbBulkHeaderLength + data_size);
+                R_TRY(this->Add<u32>(wire_len));
                 R_TRY(this->Add<u16>(PtpUsbBulkContainerType_Data));
                 R_TRY(this->Add<u16>(request.code));
                 R_TRY(this->Add<u32>(request.trans_id));

@@ -21,6 +21,7 @@ typedef enum {
     OV_HIT_KEY,        // button / hint pill, buttons = OvTouchKey mask
     OV_HIT_OUTSIDE,    // dimmed backdrop of a modal -> B (close / cancel)
     OV_HIT_PANEL,      // modal panel body: absorbs taps, no action
+    OV_HIT_TARGET,     // Games tab / preflight: toggle install target NAND <-> SD Card (HOME)
 } OvHitKind;
 
 typedef enum {
@@ -61,6 +62,8 @@ enum {
     OV_KEY_ZR    = 1u << 7,
     OV_KEY_PLUS  = 1u << 8,
     OV_KEY_MINUS = 1u << 9,
+    OV_KEY_LEFT  = 1u << 10,  // D-pad Left (Files: cancel move)
+    OV_KEY_RIGHT = 1u << 11,  // D-pad Right (Files: move / move here)
 };
 
 typedef struct {

@@ -3,6 +3,7 @@
 #include "ov_icons.h"
 #include "ov_safety.h"
 #include "ov_ui.h"
+#include "ov_audio.h"
 #include "ov_touch.h"
 #include <stdio.h>
 #include <string.h>
@@ -34,6 +35,8 @@ static uint32_t touch_key_for_glyph(const char *b) {
     if (!strcmp(b, "ZR") || !strcmp(b, "ZL/ZR")) return OV_KEY_ZR;
     if (!strcmp(b, "+")) return OV_KEY_PLUS;
     if (!strcmp(b, "-")) return OV_KEY_MINUS;
+    if (!strcmp(b, "<")) return OV_KEY_LEFT;
+    if (!strcmp(b, ">")) return OV_KEY_RIGHT;
     return 0;
 }
 
@@ -184,6 +187,18 @@ static void draw_usb(OvCanvas *c, const V2State *v) {
                  "Leaving this tab or pressing + stops MTP cleanly (files are flushed).");
     ov_draw_text(c, OV_FONT_REGULAR, 14.0f, 52, 590, C_MUTED,
                  "Files copied into 1: Project Spider land in user:/project_spider/ — put .nro into apps/ for the NAND Launcher.");
+    {
+        bool on = v->usb_root_user_on;
+        ov_fill_rrect(c, 700, 548, 520, 36, 8.0f, on ? ov_rgba(0xD9, 0xB4, 0x5A, 55) : ov_rgb(0x26, 0x37, 0x28));
+        ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, 960, 556, on ? C_AMBER : C_SEC,
+                            on ? "Y  Root USER NAND over USB: ON" : "Y  Root USER NAND over USB: OFF");
+        ov_touch_add_key(700, 548, 520, 36, OV_KEY_Y);
+        if (on && m->root_user_exposed && v->usb_running) {
+            ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 700, 590, C_AMBER, "5: Root USER NAND (user:/) exposed");
+        } else {
+            ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 700, 590, C_MUTED, "5: Root USER NAND stays hidden until Y");
+        }
+    }
 }
 
 // ---------------- generic list ----------------
@@ -309,22 +324,41 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
     card(c, lx, ly, lw, lh);
 
     if (ns->view_mode == OV_NUP_VIEW_DUMPS) {
-        // ---- NAND dumps list (.nup / .nsp / .nsz / .xci / .xcz) ----
-        ov_draw_text(c, OV_FONT_BOLD, 16.0f, lx + 20, ly + 15, C_PRI, "NAND Game Dumps  •  user:/project_spider/");
+        // ---- Game dumps list (NAND user:/project_spider/ + SD card sdmc:/) (.nup / .nsp / .nsz / .xci / .xcz) ----
+        {
+            int n_sd = 0;
+            for (int k = 0; k < ns->count; k++) if (ns->items[k].on_sd) n_sd++;
+            char hd[128];
+            snprintf(hd, sizeof(hd), "Game Dumps  •  NAND user:/project_spider/ (%d)  +  SD card sdmc:/ (%d)",
+                     ns->count - n_sd, n_sd);
+            ov_draw_text(c, OV_FONT_BOLD, 16.0f, lx + 20, ly + 15, C_PRI, hd);
+        }
         if (has_recovery) {
             ov_draw_text_right(c, OV_FONT_BOLD, 13.0f, lx + lw - 20, ly + 17, C_AMBER,
                                "Incomplete operation detected — press ZR to review & clean up");
         } else {
-            ov_draw_text_right(c, OV_FONT_REGULAR, 13.5f, lx + lw - 20, ly + 17, C_EMERALD,
-                               "NUP: direct NAND → HOME  •  NSP/NSZ/XCI/XCZ: convert + HOME");
+            // Target pill (tap = toggle), also toggled with L3 (left stick click).
+            const char *tl = v->install_to_sd ? "Target: SD Card (HOME)" : "Target: NAND (HOME)";
+            uint32_t tc = v->install_to_sd ? C_CYAN : C_EMERALD;
+            int tw = ov_text_width(OV_FONT_BOLD, 13.0f, tl) + 22;
+            int tx = lx + lw - 20 - tw;
+            ov_fill_rrect(c, tx, ly + 9, tw, 30, 15.0f, (tc & 0x00FFFFFF) | 0x20000000);
+            ov_stroke_rrect(c, tx, ly + 9, tw, 30, 15.0f, 1.2f, (tc & 0x00FFFFFF) | 0xAA000000);
+            ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx + 11, ly + 16, tc, tl);
+            ov_touch_add(OV_HIT_TARGET, tx - 4, ly + 4, tw + 8, 40, 0, 0, 0);
+            const char *hint = "[L3]";
+            int hw2 = ov_text_width(OV_FONT_BOLD, 13.0f, hint);
+            ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx - 8 - hw2, ly + 16, C_SEC, hint);
         }
 
         if (ns->count == 0) {
             ov_draw_text_center(c, OV_FONT_BOLD, 19.0f, lx + lw / 2, ly + 190, C_PRI,
-                                "No game dumps found in user:/project_spider/");
+                                "No game dumps found in NAND user:/project_spider/ or on the SD card");
             ov_draw_text_center(c, OV_FONT_REGULAR, 15.0f, lx + lw / 2, ly + 228, C_SEC,
-                                "Switch to USB (OpenMTP), copy .nup / .nsp / .nsz / .xci / .xcz into 1: Project Spider (NAND),");
+                                "Copy .nup / .nsp / .nsz / .xci / .xcz into 1: Project Spider (NAND), or onto the SD card");
             ov_draw_text_center(c, OV_FONT_REGULAR, 15.0f, lx + lw / 2, ly + 252, C_SEC,
+                                "(sdmc:/ root, games/, dumps/, nup/, nsp/, xci/, switch/ouncevault/ — up to 3 folders deep),");
+            ov_draw_text_center(c, OV_FONT_REGULAR, 15.0f, lx + lw / 2, ly + 276, C_SEC,
                                 "then come back here and press Y to rescan and A to run preflight & install.");
             return;
         }
@@ -369,27 +403,35 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
                 ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, lx + 55, ry + 23, bc, fmt);
             }
 
+            // Source badge + display path: [SD] sdmc:/... or [NAND] user:/project_spider/...
+            char src_path[600];
+            if (it->on_sd) {
+                snprintf(src_path, sizeof(src_path), "[SD] sdmc:/%s", it->rel_path);
+            } else {
+                snprintf(src_path, sizeof(src_path), "[NAND] user:/project_spider/%s", it->rel_path);
+            }
+
             // Title + TitleID + Version
             ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, text_x, ry + 9, 560, C_PRI, it->name);
             char meta[256];
             uint32_t meta_col = C_SEC;
             if (!it->valid) {
                 meta_col = C_ROSE;
-                snprintf(meta, sizeof(meta), "user:/project_spider/%s%s%s",
-                         it->rel_path, it->note[0] ? "  •  " : "", it->note);
+                snprintf(meta, sizeof(meta), "%s%s%s",
+                         src_path, it->note[0] ? "  •  " : "", it->note);
             } else if (it->keys_missing) {
                 meta_col = C_AMBER;
-                snprintf(meta, sizeof(meta), "%s  •  user:/project_spider/%s",
+                snprintf(meta, sizeof(meta), "%s  •  %s",
                          it->note[0] ? it->note : ("Requires " OV_DEFAULT_KEYS_DISPLAY),
-                         it->rel_path);
+                         src_path);
             } else if (it->title_id) {
-                snprintf(meta, sizeof(meta), "%016llX  •  %s  •  user:/project_spider/%s",
+                snprintf(meta, sizeof(meta), "%016llX  •  %s  •  %s",
                          (unsigned long long)it->title_id,
                          it->version[0] ? it->version : "v0",
-                         it->rel_path);
+                         src_path);
             } else {
-                snprintf(meta, sizeof(meta), "user:/project_spider/%s%s%s",
-                         it->rel_path, it->note[0] ? "  •  " : "", it->note);
+                snprintf(meta, sizeof(meta), "%s%s%s",
+                         src_path, it->note[0] ? "  •  " : "", it->note);
             }
             ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, text_x, ry + 36, 620, meta_col, meta);
 
@@ -748,7 +790,11 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     const AppState *st = &v->fs;
     card(c, 28, 76, 604, 64);
     space_line(c, 48, 86, "NAND USER", &st->user_info, false);
-    ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 48, 112, C_MUTED, "Safe zone: user:/project_spider/   •   everything else read-only");
+    if (st->active_tab == TAB_USER_ROOT) {
+        ov_draw_text(c, OV_FONT_BOLD, 12.5f, 48, 112, C_AMBER, "WARNING: Root USER NAND (user:/) — Contents/ and save/ live here");
+    } else {
+        ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 48, 112, C_MUTED, "Safe zone: user:/project_spider/   •   everything else read-only");
+    }
     card(c, 648, 76, 604, 64);
     space_line(c, 668, 86, "microSD", &st->sd_info, true);
     ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 668, 112, C_MUTED, "X on SD: copy selected item to user:/project_spider/");
@@ -756,15 +802,27 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     int lx = 28, ly = 154, lw = 1224, lh = 480;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly + 46, lw, lh - 46, 52, OV_LIST_FILES, 0);
-    bool user = st->active_tab == TAB_USER;
-    // storage switcher
-    ov_fill_rrect(c, lx + 12, ly + 10, 150, 30, 8.0f, user ? ov_rgba(0x6E, 0x8F, 0x63, 55) : ov_rgb(0x26, 0x37, 0x28));
-    ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, lx + 87, ly + 16, user ? C_CYAN : C_MUTED, "ZL  NAND USER");
-    ov_touch_add(OV_HIT_SUBTAB, lx + 12, ly + 10, 150, 30, 0, OV_SUB_FILES, 0);
-    ov_fill_rrect(c, lx + 170, ly + 10, 150, 30, 8.0f, !user ? ov_rgba(0xC8, 0xB5, 0x7A, 48) : ov_rgb(0x26, 0x37, 0x28));
-    ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, lx + 245, ly + 16, !user ? C_PURPLE : C_MUTED, "ZR  SD CARD");
-    ov_touch_add(OV_HIT_SUBTAB, lx + 170, ly + 10, 150, 30, 1, OV_SUB_FILES, 0);
-    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, lx + 340, ly + 16, 700, C_PRI, st->cur_path[st->active_tab]);
+    bool spider = st->active_tab == TAB_USER;
+    bool sd = st->active_tab == TAB_SD;
+    bool root = st->active_tab == TAB_USER_ROOT;
+    // storage switcher: Project Spider / SD Card / Root USER NAND
+    ov_fill_rrect(c, lx + 12, ly + 10, 188, 30, 8.0f, spider ? ov_rgba(0x6E, 0x8F, 0x63, 55) : ov_rgb(0x26, 0x37, 0x28));
+    ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, lx + 106, ly + 16, spider ? C_CYAN : C_MUTED, "ZL  Project Spider");
+    ov_touch_add(OV_HIT_SUBTAB, lx + 12, ly + 10, 188, 30, 0, OV_SUB_FILES, 0);
+    ov_fill_rrect(c, lx + 208, ly + 10, 150, 30, 8.0f, sd ? ov_rgba(0xC8, 0xB5, 0x7A, 48) : ov_rgb(0x26, 0x37, 0x28));
+    ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, lx + 283, ly + 16, sd ? C_PURPLE : C_MUTED, "ZR  SD Card");
+    ov_touch_add(OV_HIT_SUBTAB, lx + 208, ly + 10, 150, 30, 1, OV_SUB_FILES, 0);
+    ov_fill_rrect(c, lx + 366, ly + 10, 210, 30, 8.0f, root ? ov_rgba(0xD9, 0xB4, 0x5A, 70) : ov_rgb(0x26, 0x37, 0x28));
+    ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, lx + 471, ly + 16, root ? C_AMBER : C_MUTED, "L3  Root USER NAND");
+    ov_touch_add(OV_HIT_SUBTAB, lx + 366, ly + 10, 210, 30, 2, OV_SUB_FILES, 0);
+    if (v->files_move_active) {
+        char mv[420];
+        snprintf(mv, sizeof(mv), "Moving: %s  —  open target folder,  >  Move Here,  <  Cancel", v->files_move_name);
+        ov_fill_rrect(c, lx + 584, ly + 8, 520, 32, 8.0f, ov_rgba(0xD9, 0xB4, 0x5A, 55));
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.5f, lx + 594, ly + 15, 500, C_AMBER, mv);
+    } else {
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, lx + 590, ly + 16, 450, root ? C_AMBER : C_PRI, st->cur_path[st->active_tab]);
+    }
     char cnt[40];
     snprintf(cnt, sizeof(cnt), "%d items", st->entry_count);
     ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, lx + lw - 20, ly + 18, C_MUTED, cnt);
@@ -808,6 +866,7 @@ static void footer(OvCanvas *c, const V2State *v) {
     switch (v->tab) {
     case V2_TAB_USB:
         if (!v->usb_running) x = btn(c, x, y, "X", "Start MTP");
+        x = btn(c, x, y, "Y", v->usb_root_user_on ? "Root NAND USB: ON" : "Root NAND USB: OFF");
         break;
     case V2_TAB_NUP:
         if (v->nup.view_mode == OV_NUP_VIEW_DUMPS) {
@@ -816,6 +875,7 @@ static void footer(OvCanvas *c, const V2State *v) {
             x = btn(c, x, y, "X", "View");
             x = btn(c, x, y, "Y", "Rescan");
             x = btn(c, x, y, "ZL", "Sig Plugin");
+            x = btn(c, x, y, "L3", v->install_to_sd ? "Target: SD Card" : "Target: NAND");
         } else if (v->nup.view_mode == OV_NUP_VIEW_HOME) {
             x = btn(c, x, y, "A", "Repair");
             x = btn(c, x, y, "B", "Cover");
@@ -859,9 +919,16 @@ static void footer(OvCanvas *c, const V2State *v) {
     case V2_TAB_FILES:
         x = btn(c, x, y, "A", "Open / Info");
         x = btn(c, x, y, "B", "Up");
-        x = btn(c, x, y, "ZL/ZR", "Storage");
-        x = btn(c, x, y, "X", "Copy to NAND");
-        x = btn(c, x, y, "Y", "Delete");
+        x = btn(c, x, y, "ZL/ZR", "Storage / Root");
+        x = btn(c, x, y, "L3", "Root NAND");
+        if (v->files_move_active) {
+            x = btn(c, x, y, ">", "Move Here");
+            x = btn(c, x, y, "<", "Cancel Move");
+        } else {
+            x = btn(c, x, y, "X", "Copy to NAND");
+            x = btn(c, x, y, "Y", "Delete");
+            x = btn(c, x, y, ">", "Move");
+        }
         break;
     default: break;
     }
@@ -869,7 +936,7 @@ static void footer(OvCanvas *c, const V2State *v) {
 
     // Active theme + switch hint, right-aligned
     char th[64];
-    snprintf(th, sizeof(th), "[-] Theme: %s", ov_theme_name(ov_theme_get()));
+    snprintf(th, sizeof(th), "[-] Theme: %s   [R3] Music: %s", ov_theme_name(ov_theme_get()), ov_audio_muted() ? "OFF" : "ON");
     int thw = ov_text_width(OV_FONT_REGULAR, 14.0f, th);
     if (1252 - thw > x + 8) {
         ov_draw_text_right(c, OV_FONT_REGULAR, 14.0f, 1252, y + 4, C_SEC, th);
@@ -918,6 +985,29 @@ static void modal_progress(OvCanvas *c, const V2State *v) {
     ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, x + 28, y + 154, w - 56, C_MUTED, v->prog_stage);
     if (v->prog_cancellable || v->prog_total) ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, x + w - 28, y + 190, C_MUTED, "B: cancel");
     if (can_cancel) ov_touch_add_key(x + w - 150, y + 180, 130, 40, OV_KEY_B);
+}
+
+
+static void modal_user_root_warn(OvCanvas *c, const V2State *v, bool usb) {
+    (void)v;
+    touch_modal_begin(true);
+    dim(c);
+    int w = 860, h = 300, x = (OV_SCREEN_W - w) / 2, y = (OV_SCREEN_H - h) / 2;
+    card(c, x, y, w, h);
+    touch_modal_panel(x, y, w, h);
+    ov_draw_text(c, OV_FONT_BOLD, 20.0f, x + 28, y + 20, C_AMBER,
+                 usb ? "Unlock Root USER NAND over USB?" : "Open Root USER NAND (user:/)?");
+    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, x + 28, y + 64, C_PRI,
+                 "This opens the full USER NAND root (user:/), not SYSTEM.");
+    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, x + 28, y + 94, C_SEC,
+                 "user:/ contains Contents/ and save/.");
+    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, x + 28, y + 122, C_SEC,
+                 "Changing or deleting system folders can break installed games or saves.");
+    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, x + 28, y + 150, C_SEC,
+                 usb ? "When unlocked, Mac sees 5: Root USER NAND (user:/)."
+                     : "Dumps in the root can be installed with A.");
+    btn(c, x + 28, y + h - 52, "A", usb ? "Unlock Root USER NAND" : "Continue");
+    btn(c, x + 360, y + h - 52, "B", "Cancel");
 }
 
 static void modal_confirm(OvCanvas *c, const V2State *v, bool launch) {
@@ -1089,9 +1179,14 @@ static void modal_confirm_nup(OvCanvas *c, const V2State *v) {
         ov_draw_text(c, OV_FONT_BOLD, 14.0f, bx + 16, sy + 12, C_ROSE, "INSTALLATION BLOCKED");
         ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, bx + 16, sy + 38, bw - 32, C_PRI,
                               pf->hard_reason[0] ? pf->hard_reason : "Cannot install this file.");
-        btn(c, x + 28, y + h - 46, "B", "Close");
+        int cbx = btn(c, x + 28, y + h - 46, "B", "Close");
         if (pf->journal_pending) {
-            btn(c, x + 180, y + h - 46, "Y", "Open Incomplete Ops");
+            cbx = btn(c, cbx + 6, y + h - 46, "Y", "Open Incomplete Ops");
+        }
+        {
+            int tbx = cbx + 6;
+            btn(c, tbx, y + h - 46, "L3", v->install_to_sd ? "Target: SD Card (HOME)" : "Target: NAND (HOME)");
+            ov_touch_add(OV_HIT_TARGET, tbx - 4, y + h - 54, 260, 40, 0, 0, 0);
         }
     } else if (pf->warn_count > 0) {
         ov_fill_rrect(c, bx, sy, bw, 76, 10.0f, (C_AMBER & 0x00FFFFFF) | 0x1E000000);
@@ -1102,7 +1197,12 @@ static void modal_confirm_nup(OvCanvas *c, const V2State *v) {
             ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, bx + 16, sy + 32 + wi * 20, bw - 32, C_PRI, pf->warns[wi]);
         }
         btn(c, x + 28, y + h - 46, "A", "Confirm & Install Anyway");
-        btn(c, x + 310, y + h - 46, "B", "Cancel");
+        int wbx = btn(c, x + 310, y + h - 46, "B", "Cancel");
+        {
+            int tbx = wbx + 6;
+            btn(c, tbx, y + h - 46, "L3", v->install_to_sd ? "Target: SD Card" : "Target: NAND");
+            ov_touch_add(OV_HIT_TARGET, tbx - 4, y + h - 54, 190, 40, 0, 0, 0);
+        }
     } else {
         ov_fill_rrect(c, bx, sy, bw, 76, 10.0f, (C_EMERALD & 0x00FFFFFF) | 0x18000000);
         ov_stroke_rrect(c, bx, sy, bw, 76, 10.0f, 1.0f, (C_EMERALD & 0x00FFFFFF) | 0x88000000);
@@ -1115,7 +1215,12 @@ static void modal_confirm_nup(OvCanvas *c, const V2State *v) {
                      v->pending_auto_delete ? C_AMBER : C_SEC, ad_line);
         int bxx = btn(c, x + 28, y + h - 46, "A", v->pending_is_queue ? "Start Queue Install" : "Install to HOME");
         bxx = btn(c, bxx + 6, y + h - 46, "X", v->pending_auto_delete ? "Auto-Delete: ON" : "Auto-Delete: OFF");
-        btn(c, bxx + 6, y + h - 46, "B", "Cancel");
+        bxx = btn(c, bxx + 6, y + h - 46, "B", "Cancel");
+        {
+            int tbx = bxx + 6;
+            btn(c, tbx, y + h - 46, "L3", v->install_to_sd ? "Target: SD Card" : "Target: NAND");
+            ov_touch_add(OV_HIT_TARGET, tbx - 4, y + h - 54, 190, 40, 0, 0, 0);
+        }
     }
 }
 
@@ -1125,7 +1230,8 @@ static void modal_post_nup(OvCanvas *c, const V2State *v) {
     int w = 840, h = 270, x = (OV_SCREEN_W - w) / 2, y = (OV_SCREEN_H - h) / 2;
     card(c, x, y, w, h);
     touch_modal_panel(x, y, w, h);
-    ov_draw_text(c, OV_FONT_BOLD, 21.0f, x + 28, y + 20, C_EMERALD, "Installed to HOME (System Memory)!");
+    ov_draw_text(c, OV_FONT_BOLD, 21.0f, x + 28, y + 20, C_EMERALD,
+                 v->install_to_sd ? "Installed to HOME (SD Card)!" : "Installed to HOME (System Memory)!");
     // The auto-clear note (if appended by main.c) gets its own line so it is never ellipsized.
     static const char bl_tag[] = "FunctionBlackList auto-cleared";
     const char *bl_note = strstr(v->post_nup_msg, bl_tag);
@@ -2094,6 +2200,8 @@ void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     switch (v->modal) {
     case V2_MODAL_PROGRESS: modal_progress(c, v); break;
     case V2_MODAL_CONFIRM_DELETE: modal_confirm(c, v, false); break;
+    case V2_MODAL_CONFIRM_USER_ROOT: modal_user_root_warn(c, v, false); break;
+    case V2_MODAL_CONFIRM_USER_ROOT_USB: modal_user_root_warn(c, v, true); break;
     case V2_MODAL_CONFIRM_LAUNCH: modal_confirm(c, v, true); break;
     case V2_MODAL_CONFIRM_NUP_INSTALL: modal_confirm_nup(c, v); break;
     case V2_MODAL_POST_NUP_INSTALL: modal_post_nup(c, v); break;

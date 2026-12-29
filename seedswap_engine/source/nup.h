@@ -30,6 +30,7 @@ bool nup_is_name(const char *path);
 bool nup_is_header(const uint8_t *h, size_t n);
 Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn);
 void nup_close(Nup *n);
+void nup_adopt_size(Nup *n, uint64_t size);
 void nup_set_reader(Nup *n, NupReadFn read, void *user);
 const NupTitle *nup_base(const Nup *n);
 const NupTitle *nup_newest(const Nup *n);

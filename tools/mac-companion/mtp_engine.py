@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import ctypes.util
 import dataclasses
+import hashlib
+import io
+import json
 import os
 import platform
 import struct
@@ -51,6 +54,7 @@ OP_GET_OBJECT_HANDLES = 0x1007
 OP_GET_OBJECT_INFO = 0x1008
 OP_GET_OBJECT = 0x1009
 OP_DELETE_OBJECT = 0x100B
+OP_MOVE_OBJECT = 0x1019
 OP_SEND_OBJECT_INFO = 0x100C
 OP_SEND_OBJECT = 0x100D
 OP_MTP_GET_OBJECT_PROPS_SUPPORTED = 0x9801
@@ -59,6 +63,110 @@ OP_MTP_GET_OBJECT_PROP_VALUE = 0x9803
 OP_MTP_SET_OBJECT_PROP_VALUE = 0x9804
 OP_MTP_GET_OBJ_PROP_LIST = 0x9805
 OP_MTP_SEND_OBJECT_PROP_LIST = 0x9808
+OP_GET_PARTIAL_OBJECT_64 = 0x95C1
+OP_SEND_PARTIAL_OBJECT = 0x95C2
+OP_TRUNCATE_OBJECT = 0x95C3
+OP_OV_GET_OBJECT_SHA256 = 0x95F0
+RESUME_CHUNK_SIZE = 16 * 1024 * 1024
+
+NUP_TRAILER_FILENAME = ".ov_nup_trailer.bin"
+NUP_TRAILER_MAGIC = b"OVNUPTR1"
+NUP_TRAILER_THRESHOLD = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_TRAILER_FAILFAST_OFF)
+NUP_TRAILER_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_PRELOAD_MAX_BYTES)
+NUP_TRAILER_MAX_SLICES = 16
+
+
+def inspect_nup_trailer(
+    local_path: str,
+    threshold: int = NUP_TRAILER_THRESHOLD,
+) -> Optional[Dict[str, Any]]:
+    """
+    Inspect a local .nup file in <1 ms to see if its TOC/index sits past the initial
+    stream window (a trailer/footer-TOC .nup, e.g. Indiana Jones).
+
+    Returns None for normal header-TOC .nup files (toc_off <= threshold) or non-.nup files.
+    Otherwise returns a dict containing the packed OVNUPTR1 payload ready to pre-seed
+    on Switch 2 via .ov_nup_trailer.bin before streaming the .nup.
+    """
+    try:
+        file_size = os.path.getsize(local_path)
+    except OSError:
+        return None
+    if file_size < 0x80:
+        return None
+
+    with open(local_path, "rb") as f:
+        head = f.read(0x80)
+        if len(head) < 0x80 or head[:4] != b"NUP\x01":
+            return None
+        toc_off, toc_size = struct.unpack_from("<QQ", head, 0x08)
+        ntitles = struct.unpack_from("<I", head, 0x48)[0]
+
+        if toc_off < 0x80 or toc_size < 0x30 or toc_off > file_size or toc_size > file_size - toc_off:
+            return None
+        if toc_off <= threshold:
+            return None
+        if toc_size > NUP_TRAILER_MAX_BYTES:
+            raise MtpError(
+                f"Оглавление .nup слишком велико для предзагрузки ({toc_size / (1024 * 1024):.1f} МБ). "
+                "Скопируйте этот .nup на SD-карту и установите оттуда."
+            )
+
+        f.seek(toc_off)
+        toc_bytes = f.read(toc_size)
+        if len(toc_bytes) != toc_size:
+            return None
+
+        slices: List[Tuple[int, bytes]] = [(toc_off, toc_bytes)]
+        total_slice_bytes = toc_size
+
+        def _is_covered(off: int, length: int) -> bool:
+            end = off + length
+            for s_off, s_data in slices:
+                if off >= s_off and end <= s_off + len(s_data):
+                    return True
+            return False
+
+        # Also pre-seed any title control records (NACP/icon/name) that sit past threshold.
+        if (
+            toc_bytes[:4] == b"TOC\x01"
+            and ntitles > 0
+            and 0x30 + 0x40 * ntitles <= len(toc_bytes)
+        ):
+            for i in range(ntitles):
+                if len(slices) >= NUP_TRAILER_MAX_SLICES:
+                    break
+                rec_pos = 0x30 + 0x40 * i
+                blob_off = struct.unpack_from("<Q", toc_bytes, rec_pos + 32)[0]
+                blob_size = struct.unpack_from("<I", toc_bytes, rec_pos + 40)[0]
+                if (
+                    blob_size >= 8
+                    and blob_off > threshold
+                    and blob_off <= file_size
+                    and blob_size <= file_size - blob_off
+                    and not _is_covered(blob_off, blob_size)
+                    and total_slice_bytes + blob_size <= NUP_TRAILER_MAX_BYTES
+                ):
+                    f.seek(blob_off)
+                    blob_bytes = f.read(blob_size)
+                    if len(blob_bytes) == blob_size:
+                        slices.append((blob_off, blob_bytes))
+                        total_slice_bytes += blob_size
+
+    buf = bytearray()
+    buf += NUP_TRAILER_MAGIC
+    buf += struct.pack("<QII", file_size, len(slices), 0)
+    for s_off, s_data in slices:
+        buf += struct.pack("<QQ", s_off, len(s_data))
+        buf += s_data
+
+    return {
+        "file_size": file_size,
+        "toc_off": toc_off,
+        "toc_size": toc_size,
+        "slices": len(slices),
+        "payload": bytes(buf),
+    }
 
 # Response Codes
 RESP_OK = 0x2001
@@ -70,6 +178,9 @@ RESP_PARAMETER_NOT_SUPPORTED = 0x2006
 RESP_INVALID_STORAGE_ID = 0x2008
 RESP_INVALID_OBJECT_HANDLE = 0x2009
 RESP_STORE_FULL = 0x200C
+RESP_ACCESS_DENIED = 0x200F
+RESP_INVALID_PARENT_OBJECT = 0x201A
+RESP_INVALID_PARAMETER = 0x201D
 RESP_SESSION_ALREADY_OPEN = 0x201E
 RESP_MTP_OBJECT_PROP_NOT_SUPPORTED = 0xA80A
 RESP_MTP_INVALID_OBJECT_PROP_VALUE = 0xA802
@@ -99,6 +210,14 @@ SIZE_32BIT_SENTINEL = 0xFFFFFFFF
 DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_MS = 15000
 TRANSFER_TIMEOUT_MS = 60000
+# Final SendObject response: the Direct NUP stream install finishes inside CloseFile.
+SEND_OBJECT_RESPONSE_TIMEOUT_MS = 30 * 60 * 1000
+
+
+MOVE_UNSUPPORTED_MSG = (
+    "Эта версия OunceVault_v2b.nro на Switch 2 не поддерживает перемещение файлов внутри SD-карты. "
+    "Обновите OunceVault_v2b.nro на Switch 2 до новой версии и подключитесь снова."
+)
 
 
 class MtpError(Exception):
@@ -123,6 +242,10 @@ class MtpProtocolError(MtpError):
 
 class MtpCancelled(MtpError):
     """Transfer cancelled by user."""
+
+
+class MtpIntegrityError(MtpError):
+    """SHA-256 integrity verification mismatch."""
 
 
 @dataclasses.dataclass
@@ -327,7 +450,15 @@ class PyUsbBulkTransport(BulkTransport):
         # Zero-length packet (ZLP)
         if len(data) == 0:
             return int(self.ep_out.write(b"", timeout=timeout_ms))
-        return int(self.ep_out.write(data, timeout=timeout_ms))
+        mv = memoryview(data)
+        total = len(mv)
+        sent = 0
+        while sent < total:
+            n = int(self.ep_out.write(mv[sent:], timeout=timeout_ms))
+            if n <= 0:
+                raise MtpError(f"USB Bulk OUT short write ({sent}/{total} bytes)")
+            sent += n
+        return sent
 
     def read(self, size: int, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> bytes:
         if self.closed:
@@ -852,6 +983,38 @@ class MtpClient:
         with self._lock:
             self._transact_no_data(OP_DELETE_OBJECT, (handle,))
 
+    def supports_move(self) -> bool:
+        return self.supports_op(OP_MOVE_OBJECT)
+
+    def move_object(self, object_id: int, target_storage_id: int, target_parent_id: int) -> None:
+        """Instant server-side move (MTP MoveObject 0x1019) inside one storage.
+
+        target_parent_id may be ROOT_PARENT (0xFFFFFFFF) or 0 for the storage root.
+        """
+        with self._lock:
+            if not self.supports_move():
+                raise MtpError(MOVE_UNSUPPORTED_MSG)
+            try:
+                self._transact_no_data(
+                    OP_MOVE_OBJECT,
+                    (int(object_id) & 0xFFFFFFFF, int(target_storage_id) & 0xFFFFFFFF, int(target_parent_id) & 0xFFFFFFFF),
+                )
+            except MtpProtocolError as exc:
+                code = exc.response_code
+                if code == RESP_OPERATION_NOT_SUPPORTED:
+                    raise MtpError(MOVE_UNSUPPORTED_MSG) from exc
+                if code == RESP_INVALID_PARAMETER:
+                    raise MtpError("В папке назначения уже есть файл или папка с таким именем") from exc
+                if code == RESP_ACCESS_DENIED:
+                    raise MtpError("Перемещение невозможно: нельзя переместить папку в саму себя или в её подпапку, либо хранилище не поддерживает перемещение") from exc
+                if code == RESP_INVALID_PARENT_OBJECT:
+                    raise MtpError("Папка назначения не найдена или недоступна") from exc
+                if code == RESP_INVALID_OBJECT_HANDLE:
+                    raise MtpError("Объект не найден на Switch 2 — обновите список") from exc
+                if code == RESP_INVALID_STORAGE_ID:
+                    raise MtpError("Хранилище назначения не найдено") from exc
+                raise
+
     def rename_object(self, handle: int, new_name: str) -> None:
         with self._lock:
             if not new_name or "/" in new_name or "\\" in new_name:
@@ -1007,7 +1170,10 @@ class MtpClient:
             if (total_wire % self.transport.wMaxPacketSize) == 0:
                 self.transport.write(b"", timeout_ms=TRANSFER_TIMEOUT_MS)
 
-            self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+            # The responder closes the file before answering SendObject. For the Direct NUP
+            # stream storage, CloseFile waits for the HOME install to finish, which can take
+            # many minutes for a large game, so allow a long wait for this final response.
+            self._read_response(trans_id, timeout_ms=SEND_OBJECT_RESPONSE_TIMEOUT_MS)
             return handle
 
     def send_file(
@@ -1036,62 +1202,753 @@ class MtpClient:
                 use_prop_list=use_prop_list,
             )
 
+    def supports_op(self, opcode: int) -> bool:
+        if not self.device_info:
+            return False
+        ops = getattr(self.device_info, "operations", None) or getattr(self.device_info, "operations_supported", None)
+        return bool(ops and opcode in ops)
+
+    def supports_resumable(self) -> bool:
+        return self.supports_op(OP_SEND_PARTIAL_OBJECT) and self.supports_op(OP_GET_PARTIAL_OBJECT_64)
+
+    def supports_sha256(self) -> bool:
+        return self.supports_op(OP_OV_GET_OBJECT_SHA256)
+
+    def get_object_sha256(self, handle: int, max_len: int = 0) -> Tuple[int, str]:
+        """Compute SHA-256 on Switch 2 (max_len == 0 hashes full object). Returns (hashed_size, hex_digest)."""
+        with self._lock:
+            lo = max_len & 0xFFFFFFFF
+            hi = (max_len >> 32) & 0xFFFFFFFF
+            data, _ = self._transact_data_in(
+                OP_OV_GET_OBJECT_SHA256, (handle, lo, hi), timeout_ms=TRANSFER_TIMEOUT_MS
+            )
+            if len(data) < 40:
+                raise MtpProtocolError(f"Short OvGetObjectSha256 response: {len(data)} bytes")
+            hashed_size = struct.unpack_from("<Q", data, 0)[0]
+            hex_digest = data[8:40].hex()
+            return hashed_size, hex_digest
+
+    def truncate_object(self, handle: int, new_size: int) -> None:
+        with self._lock:
+            lo = new_size & 0xFFFFFFFF
+            hi = (new_size >> 32) & 0xFFFFFFFF
+            self._transact_no_data(OP_TRUNCATE_OBJECT, (handle, lo, hi), timeout_ms=TRANSFER_TIMEOUT_MS)
+
+    def get_object_bytes(self, handle: int) -> bytes:
+        """Read a small object (e.g. .ov_resume.json) completely into memory."""
+        with self._lock:
+            data, _ = self._transact_data_in(OP_GET_OBJECT, (handle,), timeout_ms=DEFAULT_TIMEOUT_MS)
+            return data
+
+    def get_partial_object_64(
+        self,
+        handle: int,
+        offset: int,
+        max_bytes: int,
+        out_file: BinaryIO,
+        hasher: Optional[Any] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        base_done: int = 0,
+        total_size: int = 0,
+        start_t: float = 0.0,
+    ) -> int:
+        """Read up to max_bytes starting at 64-bit offset via Android GetPartialObject64 (0x95C1)."""
+        with self._lock:
+            assert self.transport is not None
+            lo = offset & 0xFFFFFFFF
+            hi = (offset >> 32) & 0xFFFFFFFF
+            trans_id = self._send_command(
+                OP_GET_PARTIAL_OBJECT_64, (handle, lo, hi, max_bytes & 0xFFFFFFFF), timeout_ms=TRANSFER_TIMEOUT_MS
+            )
+            first = self._read_packet_skip_zlp(self.chunk_size, timeout_ms=TRANSFER_TIMEOUT_MS)
+            hdr_len, ctype, rcode, _rtid = unpack_container_header(first)
+            if ctype == CONTAINER_RESPONSE:
+                raise MtpProtocolError(f"GetPartialObject64 ошибка 0x{rcode:04X}", response_code=rcode)
+            if ctype != CONTAINER_DATA:
+                raise MtpProtocolError(f"Ожидался Data-контейнер для GetPartialObject64, получен {ctype}")
+
+            wire_len = max_bytes
+            if hdr_len != SIZE_32BIT_SENTINEL and hdr_len >= BULK_HEADER_LEN:
+                wire_len = hdr_len - BULK_HEADER_LEN
+
+            received = 0
+            last_cb_t = 0.0
+            t0 = start_t or time.monotonic()
+
+            initial_payload = first[BULK_HEADER_LEN:]
+            if initial_payload and wire_len > 0:
+                take = initial_payload[: min(len(initial_payload), wire_len)]
+                out_file.write(take)
+                if hasher is not None:
+                    hasher.update(take)
+                received += len(take)
+
+            while received < wire_len:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise MtpCancelled("Скачивание отменено пользователем")
+                want = min(self.chunk_size, wire_len - received)
+                chunk = self.transport.read(want, timeout_ms=TRANSFER_TIMEOUT_MS)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+                received += len(chunk)
+                now = time.monotonic()
+                if progress_cb and (now - last_cb_t >= 0.1 or received == wire_len):
+                    done = base_done + received
+                    tot = total_size or done
+                    elapsed = max(1e-6, now - t0)
+                    bps = max(1.0, (done - base_done) / elapsed) if done > base_done else 1.0
+                    # Use overall session rate when available
+                    mbps = (done / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+                    eta = max(0.0, (tot - done) / (done / elapsed)) if done > 0 else 0.0
+                    progress_cb(done, tot, mbps, eta)
+                    last_cb_t = now
+
+            if progress_cb and received == wire_len:
+                now = time.monotonic()
+                done = base_done + received
+                tot = total_size or done
+                elapsed = max(1e-6, now - t0)
+                mbps = (done / (1024 * 1024)) / elapsed
+                eta = max(0.0, (tot - done) / (done / elapsed)) if done > 0 else 0.0
+                progress_cb(done, tot, mbps, eta)
+
+            self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+            return received
+
+    def send_partial_object(
+        self,
+        handle: int,
+        offset: int,
+        stream: BinaryIO,
+        length: int,
+        hasher: Optional[Any] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        base_done: int = 0,
+        total_size: int = 0,
+        start_t: float = 0.0,
+        session_base: int = 0,
+    ) -> int:
+        """Write length bytes at 64-bit offset via Android SendPartialObject (0x95C2)."""
+        with self._lock:
+            assert self.transport is not None
+            lo = offset & 0xFFFFFFFF
+            hi = (offset >> 32) & 0xFFFFFFFF
+            trans_id = self._send_command(
+                OP_SEND_PARTIAL_OBJECT, (handle, lo, hi, length & 0xFFFFFFFF), timeout_ms=TRANSFER_TIMEOUT_MS
+            )
+
+            total_wire = BULK_HEADER_LEN + length
+            hdr_len = total_wire if total_wire < SIZE_32BIT_SENTINEL else SIZE_32BIT_SENTINEL
+            header = pack_container_header(hdr_len, CONTAINER_DATA, OP_SEND_PARTIAL_OBJECT, trans_id)
+
+            bytes_sent = 0
+            t0 = start_t or time.monotonic()
+            last_cb_t = 0.0
+
+            first_cap = self.chunk_size - BULK_HEADER_LEN
+            first_data = stream.read(min(first_cap, length)) if length > 0 else b""
+            if len(first_data) < min(first_cap, length):
+                raise MtpError(f"Преждевременный конец файла при отправке чанка ({len(first_data)} байт)")
+            self.transport.write(header + first_data, timeout_ms=TRANSFER_TIMEOUT_MS)
+            if hasher is not None and first_data:
+                hasher.update(first_data)
+            bytes_sent += len(first_data)
+
+            while bytes_sent < length:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        if ((BULK_HEADER_LEN + bytes_sent) % self.transport.wMaxPacketSize) == 0:
+                            self.transport.write(b"", timeout_ms=3000)
+                        self._read_response(trans_id, timeout_ms=5000)
+                    except Exception:
+                        pass
+                    raise MtpCancelled("Передача отменена пользователем")
+                want = min(self.chunk_size, length - bytes_sent)
+                chunk = stream.read(want)
+                if not chunk:
+                    raise MtpError(f"Преждевременный конец файла: отправлено {bytes_sent} из {length} байт")
+                self.transport.write(chunk, timeout_ms=TRANSFER_TIMEOUT_MS)
+                if hasher is not None:
+                    hasher.update(chunk)
+                bytes_sent += len(chunk)
+
+                now = time.monotonic()
+                if progress_cb and (now - last_cb_t >= 0.1 or bytes_sent == length):
+                    done = base_done + bytes_sent
+                    tot = total_size or done
+                    elapsed = max(1e-6, now - t0)
+                    sent_this_session = max(1, done - session_base)
+                    bps = sent_this_session / elapsed
+                    mbps = bps / (1024 * 1024)
+                    eta = max(0.0, (tot - done) / bps) if bps > 0 else 0.0
+                    progress_cb(done, tot, mbps, eta)
+                    last_cb_t = now
+
+            if (total_wire % self.transport.wMaxPacketSize) == 0:
+                self.transport.write(b"", timeout_ms=TRANSFER_TIMEOUT_MS)
+
+            self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+
+            if progress_cb:
+                now = time.monotonic()
+                done = base_done + bytes_sent
+                tot = total_size or done
+                elapsed = max(1e-6, now - t0)
+                sent_this_session = max(1, done - session_base)
+                bps = sent_this_session / elapsed
+                mbps = bps / (1024 * 1024)
+                eta = max(0.0, (tot - done) / bps) if bps > 0 else 0.0
+                progress_cb(done, tot, mbps, eta)
+
+            return bytes_sent
+
+    @staticmethod
+    def _hash_local_prefix(local_path: str, prefix_len: int) -> Any:
+        h = hashlib.sha256()
+        if prefix_len <= 0:
+            return h
+        left = prefix_len
+        with open(local_path, "rb") as f:
+            while left > 0:
+                buf = f.read(min(4 * 1024 * 1024, left))
+                if not buf:
+                    break
+                h.update(buf)
+                left -= len(buf)
+        return h
+
+    def send_file_resumable(
+        self,
+        storage_id: int,
+        parent_handle: int,
+        local_path: str,
+        remote_name: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        verify_sha256: bool = True,
+        phase_cb: Optional[Callable[[str], None]] = None,
+        chunk_size: int = RESUME_CHUNK_SIZE,
+    ) -> Dict[str, Any]:
+        """
+        Resumable 64-bit upload to NAND / SD Card with on-console SHA-256 verification.
+
+        Streams into <name>.ovpart in chunk_size pieces via SendPartialObject (0x95C2).
+        On reconnect after cable pull, verifies the existing .ovpart prefix SHA-256 and
+        resumes from the exact byte offset. At EOF, verifies full-file SHA-256 on Switch 2
+        before atomically renaming <name>.ovpart -> <name>.
+        """
+        name = remote_name or os.path.basename(local_path)
+        total_size = os.path.getsize(local_path)
+
+        if not self.supports_op(OP_SEND_PARTIAL_OBJECT):
+            handle = self.send_file(
+                storage_id=storage_id,
+                parent_handle=parent_handle,
+                local_path=local_path,
+                remote_name=name,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            return {
+                "handle": handle,
+                "name": name,
+                "size": total_size,
+                "resumed_from": 0,
+                "sha256": "",
+                "verified": False,
+            }
+
+        part_name = name + ".ovpart"
+        entries = self.list_dir(storage_id, parent_handle)
+        existing_part = next((e for e in entries if (not e.is_folder) and e.name == part_name), None)
+        existing_final = next((e for e in entries if (not e.is_folder) and e.name == name), None)
+
+        offset = 0
+        resumed_from = 0
+        part_handle: Optional[int] = None
+        hasher = hashlib.sha256()
+
+        if existing_part is not None and 0 < existing_part.size <= total_size:
+            can_resume = True
+            if self.supports_sha256():
+                if phase_cb:
+                    phase_cb("checking_resume")
+                sw_sz, sw_hex = self.get_object_sha256(existing_part.handle, existing_part.size)
+                local_h = self._hash_local_prefix(local_path, existing_part.size)
+                if sw_sz == existing_part.size and sw_hex == local_h.hexdigest():
+                    hasher = local_h
+                    offset = existing_part.size
+                    resumed_from = existing_part.size
+                    part_handle = existing_part.handle
+                else:
+                    can_resume = False
+            else:
+                hasher = self._hash_local_prefix(local_path, existing_part.size)
+                offset = existing_part.size
+                resumed_from = existing_part.size
+                part_handle = existing_part.handle
+
+            if not can_resume:
+                try:
+                    self.delete_object(existing_part.handle)
+                except Exception:
+                    pass
+                existing_part = None
+        elif existing_part is not None:
+            try:
+                self.delete_object(existing_part.handle)
+            except Exception:
+                pass
+            existing_part = None
+
+        if part_handle is None:
+            part_handle = self._send_object_prop_list(storage_id, parent_handle, part_name, total_size)
+
+        if phase_cb:
+            phase_cb("transferring")
+
+        start_t = time.monotonic()
+        if progress_cb:
+            progress_cb(offset, total_size, 0.0, 0.0)
+
+        try:
+            with open(local_path, "rb") as f:
+                if offset > 0:
+                    f.seek(offset)
+                while offset < total_size:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise MtpCancelled("Передача отменена пользователем")
+                    want = min(chunk_size, total_size - offset)
+                    sent = self.send_partial_object(
+                        handle=part_handle,
+                        offset=offset,
+                        stream=f,
+                        length=want,
+                        hasher=hasher,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        base_done=offset,
+                        total_size=total_size,
+                        start_t=start_t,
+                        session_base=resumed_from,
+                    )
+                    offset += sent
+        except MtpCancelled:
+            try:
+                self.delete_object(part_handle)
+            except Exception:
+                pass
+            raise
+
+        mac_hex = hasher.hexdigest()
+        verified = False
+        if verify_sha256 and self.supports_sha256():
+            if phase_cb:
+                phase_cb("verifying")
+            sw_sz, sw_hex = self.get_object_sha256(part_handle, 0)
+            if sw_sz != total_size or sw_hex != mac_hex:
+                raise MtpIntegrityError(
+                    f"Ошибка целостности SHA-256 ({name}): контрольная сумма не совпала "
+                    f"(Mac: {mac_hex[:12]}…, Switch: {sw_hex[:12]}…, размер {sw_sz}/{total_size})"
+                )
+            verified = True
+
+        # Replace existing final file only AFTER SHA-256 passed
+        if existing_final is not None:
+            try:
+                self.delete_object(existing_final.handle)
+            except Exception:
+                pass
+        self.rename_object(part_handle, name)
+
+        return {
+            "handle": part_handle,
+            "name": name,
+            "size": total_size,
+            "resumed_from": resumed_from,
+            "sha256": mac_hex,
+            "verified": verified,
+        }
+
+    def probe_paused_direct_stream(self, storage_id: int) -> Optional[Dict[str, Any]]:
+        """Inspect a Direct NUP storage (3 or 4) for a paused stream (.ov_resume.json)."""
+        try:
+            entries = self.list_dir(storage_id, ROOT_PARENT)
+        except Exception:
+            return None
+        entry = next((e for e in entries if (not e.is_folder) and e.name == ".ov_resume.json"), None)
+        if entry is None:
+            return None
+        try:
+            raw = self.get_object_bytes(entry.handle)
+            info = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(info, dict) and info.get("name") and int(info.get("written", 0)) > 0:
+                info["storage_id"] = storage_id
+                info["resume_handle"] = entry.handle
+                return info
+        except Exception:
+            return None
+        return None
+
+    def cancel_paused_direct_stream(self, storage_id: int) -> bool:
+        info = self.probe_paused_direct_stream(storage_id)
+        if info is None:
+            return False
+        self.delete_object(int(info["resume_handle"]))
+        return True
+
+    def preseed_nup_trailer(
+        self,
+        storage_id: int,
+        local_path: str,
+        cancel_event: Optional[threading.Event] = None,
+        threshold: int = NUP_TRAILER_THRESHOLD,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        If local_path is a trailer-TOC .nup (toc_off > threshold), pre-upload its TOC
+        (and any tail control records) as .ov_nup_trailer.bin on the Direct NUP storage
+        so Switch 2 can parse the TOC at byte 0 and stream in a single forward pass.
+        """
+        info = inspect_nup_trailer(local_path, threshold=threshold)
+        if info is None:
+            return None
+        payload: bytes = info["payload"]
+        try:
+            self.send_stream(
+                storage_id=storage_id,
+                parent_handle=ROOT_PARENT,
+                filename=NUP_TRAILER_FILENAME,
+                stream=io.BytesIO(payload),
+                total_size=len(payload),
+                cancel_event=cancel_event,
+            )
+        except MtpCancelled:
+            raise
+        except MtpError as exc:
+            raise MtpError(
+                "Этот .nup хранит оглавление в конце файла (как Indiana Jones). "
+                "Для прямой установки по USB обновите OunceVault_v2b.nro на Switch 2 "
+                f"до новой версии (или скопируйте .nup на SD-карту). ({exc})"
+            ) from exc
+        return info
+
+    def send_direct_nup_resumable(
+        self,
+        storage_id: int,
+        local_path: str,
+        remote_name: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        verify_sha256: bool = True,
+        phase_cb: Optional[Callable[[str], None]] = None,
+        chunk_size: int = RESUME_CHUNK_SIZE,
+    ) -> Dict[str, Any]:
+        """
+        Resumable Direct USB-C NUP streaming to HOME (NAND or SD Card) with SHA-256 verification.
+
+        Streams in chunk_size SendPartialObject pieces so a cable disconnect pauses the Switch 2
+        HomePrebuild stream instead of losing gigabytes of progress. On reconnect, verifies the
+        prefix SHA-256 from .ov_resume.json and continues from the exact byte offset.
+        """
+        name = remote_name or os.path.basename(local_path)
+        total_size = os.path.getsize(local_path)
+
+        if not self.supports_op(OP_SEND_PARTIAL_OBJECT):
+            trailer_info = self.preseed_nup_trailer(storage_id, local_path, cancel_event=cancel_event)
+            handle = self.send_file(
+                storage_id=storage_id,
+                parent_handle=ROOT_PARENT,
+                local_path=local_path,
+                remote_name=name,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            return {
+                "handle": handle,
+                "name": name,
+                "size": total_size,
+                "resumed_from": 0,
+                "sha256": "",
+                "verified": False,
+                "trailer_preseeded": trailer_info is not None,
+            }
+
+        offset = 0
+        resumed_from = 0
+        hasher = hashlib.sha256()
+
+        paused = self.probe_paused_direct_stream(storage_id)
+        if paused is not None:
+            p_name = str(paused.get("name", ""))
+            p_total = int(paused.get("total_size", 0))
+            p_written = int(paused.get("written", 0))
+            p_sha = str(paused.get("sha256", "")).lower()
+            if p_name.lower() == name.lower() and p_total == total_size and 0 < p_written < total_size:
+                if phase_cb:
+                    phase_cb("checking_resume")
+                local_h = self._hash_local_prefix(local_path, p_written)
+                if not p_sha or local_h.hexdigest() == p_sha:
+                    hasher = local_h
+                    offset = p_written
+                    resumed_from = p_written
+                else:
+                    try:
+                        self.delete_object(int(paused["resume_handle"]))
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.delete_object(int(paused["resume_handle"]))
+                except Exception:
+                    pass
+
+        trailer_info = None
+        if offset == 0:
+            trailer_info = self.preseed_nup_trailer(storage_id, local_path, cancel_event=cancel_event)
+
+        handle = self._send_object_prop_list(storage_id, ROOT_PARENT, name, total_size)
+
+        if phase_cb:
+            phase_cb("transferring")
+
+        start_t = time.monotonic()
+        if progress_cb:
+            progress_cb(offset, total_size, 0.0, 0.0)
+
+        try:
+            with open(local_path, "rb") as f:
+                if offset > 0:
+                    f.seek(offset)
+                while offset < total_size:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise MtpCancelled("Передача отменена пользователем")
+                    want = min(chunk_size, total_size - offset)
+                    sent = self.send_partial_object(
+                        handle=handle,
+                        offset=offset,
+                        stream=f,
+                        length=want,
+                        hasher=hasher,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        base_done=offset,
+                        total_size=total_size,
+                        start_t=start_t,
+                        session_base=resumed_from,
+                    )
+                    offset += sent
+        except MtpCancelled:
+            try:
+                self.cancel_paused_direct_stream(storage_id)
+            except Exception:
+                pass
+            raise
+        except MtpError as exc:
+            # Forensic check: ask Switch 2 for the SHA-256 of the exact bytes it received
+            # before aborting, and compare with our local file prefix. That immediately proves
+            # whether USB corrupted bytes vs the local .nup failing its internal TOC checksum.
+            if self.supports_sha256():
+                diag_exc: Optional[Exception] = None
+                try:
+                    sw_sz, sw_hex = self.get_object_sha256(handle, 0)
+                    if sw_sz > 0 and sw_sz <= total_size:
+                        local_hex = self._hash_local_prefix(local_path, sw_sz).hexdigest()
+                        if local_hex == sw_hex:
+                            diag_exc = MtpError(
+                                f"{exc} | USB verified 100% bit-exact ({sw_sz} bytes, SHA-256 {sw_hex[:12]}…) — "
+                                f"the local .nup file itself failed Switch 2's internal checksum"
+                            )
+                        else:
+                            diag_exc = MtpIntegrityError(
+                                f"{exc} | USB corruption detected at {sw_sz} bytes: "
+                                f"Mac {local_hex[:12]}… != Switch {sw_hex[:12]}…"
+                            )
+                except Exception:
+                    pass
+                if diag_exc is not None:
+                    raise diag_exc from exc
+            raise
+
+        mac_hex = hasher.hexdigest()
+        verified = False
+        if verify_sha256 and self.supports_sha256():
+            if phase_cb:
+                phase_cb("verifying")
+            sw_sz, sw_hex = self.get_object_sha256(handle, 0)
+            if sw_sz != total_size or sw_hex != mac_hex:
+                raise MtpIntegrityError(
+                    f"Ошибка целостности SHA-256 при Direct Install ({name}): "
+                    f"Mac {mac_hex[:12]}… != Switch {sw_hex[:12]}…"
+                )
+            verified = True
+
+        return {
+            "handle": handle,
+            "name": name,
+            "size": total_size,
+            "resumed_from": resumed_from,
+            "sha256": mac_hex,
+            "verified": verified,
+            "trailer_preseeded": trailer_info is not None,
+        }
+
     def get_file(
         self,
         handle: int,
         local_path: str,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        resume: bool = True,
+        verify_sha256: bool = True,
+        chunk_size: int = RESUME_CHUNK_SIZE,
     ) -> int:
-        """Stream a file (including >4 GiB) from Switch 2 directly to local Mac disk."""
+        """
+        Stream a file (including >4 GiB and small/growing .log files) from Switch 2 to Mac.
+
+        Uses GetPartialObject64 (0x95C1) when supported for resumable downloads with optional
+        SHA-256 verification. Falls back to standard GetObject (0x1009), honoring the exact
+        wire Data container length so growing files (e.g. live logs) never desync USB Bulk IN.
+        """
+        parent_dir = os.path.dirname(os.path.abspath(local_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
         with self._lock:
             assert self.transport is not None
             total_size = self.get_object_size_64(handle)
+            part_path = local_path + ".ovpart"
+
+            # Resumable 64-bit partial download path (for non-empty files when device supports 0x95C1)
+            if resume and total_size > 0 and self.supports_op(OP_GET_PARTIAL_OBJECT_64):
+                offset = 0
+                hasher = hashlib.sha256()
+                if os.path.isfile(part_path):
+                    existing = os.path.getsize(part_path)
+                    if 0 < existing <= total_size:
+                        local_h = self._hash_local_prefix(part_path, existing)
+                        can_resume = True
+                        if self.supports_sha256():
+                            try:
+                                sw_sz, sw_hex = self.get_object_sha256(handle, existing)
+                                if sw_sz != existing or sw_hex != local_h.hexdigest():
+                                    can_resume = False
+                            except Exception:
+                                can_resume = False
+                        if can_resume:
+                            offset = existing
+                            hasher = local_h
+
+                mode = "r+b" if offset > 0 else "wb"
+                start_t = time.monotonic()
+                try:
+                    with open(part_path, mode) as out:
+                        if offset > 0:
+                            out.seek(offset)
+                            out.truncate(offset)
+                        if progress_cb:
+                            progress_cb(offset, total_size, 0.0, 0.0)
+                        while offset < total_size:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise MtpCancelled("Скачивание отменено пользователем")
+                            want = min(chunk_size, total_size - offset)
+                            got = self.get_partial_object_64(
+                                handle=handle,
+                                offset=offset,
+                                max_bytes=want,
+                                out_file=out,
+                                hasher=hasher,
+                                progress_cb=progress_cb,
+                                cancel_event=cancel_event,
+                                base_done=offset,
+                                total_size=total_size,
+                                start_t=start_t,
+                            )
+                            if got == 0:
+                                break
+                            offset += got
+
+                    if verify_sha256 and self.supports_sha256():
+                        sw_sz, sw_hex = self.get_object_sha256(handle, offset)
+                        mac_hex = hasher.hexdigest()
+                        if sw_sz != offset or sw_hex != mac_hex:
+                            raise MtpIntegrityError(
+                                f"Ошибка целостности SHA-256 при скачивании: "
+                                f"Mac {mac_hex[:12]}… != Switch {sw_hex[:12]}…"
+                            )
+
+                    os.replace(part_path, local_path)
+                    return offset
+                except MtpCancelled:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except Exception:
+                        pass
+                    raise
+                except MtpIntegrityError:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except Exception:
+                        pass
+                    raise
+
+            # Standard GetObject path (0-byte files or older devices without 0x95C1)
             trans_id = self._send_command(OP_GET_OBJECT, (handle,), timeout_ms=TRANSFER_TIMEOUT_MS)
 
             first = self._read_packet_skip_zlp(self.chunk_size, timeout_ms=TRANSFER_TIMEOUT_MS)
-            _hdr_len, ctype, rcode, _rtid = unpack_container_header(first)
+            hdr_len, ctype, rcode, _rtid = unpack_container_header(first)
             if ctype == CONTAINER_RESPONSE:
                 raise MtpProtocolError(f"GetObject ошибка 0x{rcode:04X}", response_code=rcode)
             if ctype != CONTAINER_DATA:
                 raise MtpProtocolError(f"Ожидался Data-контейнер для GetObject, получен {ctype}")
 
+            # Honor exact wire container length for <4 GiB files so growing logs never desync Bulk IN!
+            if hdr_len != SIZE_32BIT_SENTINEL and hdr_len >= BULK_HEADER_LEN:
+                wire_size = hdr_len - BULK_HEADER_LEN
+            else:
+                wire_size = total_size
+
             received = 0
             start_t = time.monotonic()
             last_cb_t = 0.0
-            part_path = local_path + ".ovpart"
 
             try:
                 with open(part_path, "wb") as out:
                     initial_payload = first[BULK_HEADER_LEN:]
-                    if initial_payload:
-                        to_write = initial_payload[: max(0, total_size - received)]
+                    if initial_payload and wire_size > 0:
+                        to_write = initial_payload[: max(0, wire_size - received)]
                         out.write(to_write)
                         received += len(to_write)
 
                     if progress_cb:
                         elapsed = max(1e-6, time.monotonic() - start_t)
                         mbps = (received / (1024 * 1024)) / elapsed
-                        eta = (total_size - received) / (received / elapsed) if received > 0 else 0.0
-                        progress_cb(received, total_size, mbps, eta)
+                        eta = (wire_size - received) / (received / elapsed) if received > 0 else 0.0
+                        progress_cb(received, wire_size, mbps, eta)
                         last_cb_t = time.monotonic()
 
-                    while received < total_size:
+                    while received < wire_size:
                         if cancel_event is not None and cancel_event.is_set():
                             raise MtpCancelled("Скачивание отменено пользователем")
-                        want = min(self.chunk_size, total_size - received)
+                        want = min(self.chunk_size, wire_size - received)
                         chunk = self.transport.read(want, timeout_ms=TRANSFER_TIMEOUT_MS)
                         if not chunk:
                             break
                         out.write(chunk)
                         received += len(chunk)
                         now = time.monotonic()
-                        if progress_cb and (now - last_cb_t >= 0.1 or received == total_size):
+                        if progress_cb and (now - last_cb_t >= 0.1 or received == wire_size):
                             elapsed = max(1e-6, now - start_t)
                             bps = received / elapsed
                             mbps = bps / (1024 * 1024)
-                            eta = (total_size - received) / bps if bps > 0 else 0.0
-                            progress_cb(received, total_size, mbps, eta)
+                            eta = (wire_size - received) / bps if bps > 0 else 0.0
+                            progress_cb(received, wire_size, mbps, eta)
                             last_cb_t = now
 
                 # Read Response container (automatically skips trailing 0-byte ZLP if Switch sent one)

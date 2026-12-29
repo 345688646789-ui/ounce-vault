@@ -149,3 +149,50 @@ bool ov_parent_path(const char *dir, char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s", norm);
     return true;
 }
+
+bool ov_is_root_user_nand_child(const char *full_path) {
+    if (!full_path || ov_path_has_traversal(full_path)) return false;
+    char norm[OV_MAX_PATH];
+    ov_normalize_path(full_path, norm, sizeof(norm));
+    if (strncmp(norm, "user:/", 6) != 0) return false;
+    return norm[6] != '\0';
+}
+
+bool ov_root_user_nand_safe_path(const char *in, char *out, size_t out_sz) {
+    if (!in || !out || out_sz == 0) return false;
+    const char *p = in;
+    if (*p == '/') ++p;
+    if ((p[0] == 'u' || p[0] == 'U') &&
+        (p[1] == 's' || p[1] == 'S') &&
+        (p[2] == 'e' || p[2] == 'E') &&
+        (p[3] == 'r' || p[3] == 'R') &&
+        p[4] == ':') {
+        p += 5;
+    }
+    while (*p == '/') ++p;
+
+    for (const char *q = p; *q; ++q) {
+        unsigned char c = (unsigned char)*q;
+        if (c < 0x20 || c == '\\' || c == ':') return false;
+    }
+    const char *seg = p;
+    while (*seg) {
+        const char *slash = strchr(seg, '/');
+        size_t len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (len == 0) return false;
+        if (len == 1 && seg[0] == '.') return false;
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') return false;
+        if (!slash) break;
+        seg = slash + 1;
+    }
+
+    int n = (*p == '\0') ? snprintf(out, out_sz, "/") : snprintf(out, out_sz, "/%s", p);
+    if (n <= 0 || (size_t)n >= out_sz) return false;
+    size_t len = strlen(out);
+    while (len > 1 && out[len - 1] == '/') out[--len] = '\0';
+    return out[0] == '/';
+}
+
+bool ov_root_user_usb_should_expose(bool opted_in, bool user_mounted) {
+    return opted_in && user_mounted;
+}

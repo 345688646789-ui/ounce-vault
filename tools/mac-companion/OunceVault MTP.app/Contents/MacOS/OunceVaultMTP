@@ -1,13 +1,222 @@
 #!/bin/bash
-set -euo pipefail
+# OunceVault MTP.app launcher (double-click).
+# Self-contained: the Python sources live in Contents/Resources/app.
+# The virtualenv, logs and state live in ~/Library/Application Support/OunceVault MTP,
+# so the app also works from read-only /Applications or a mounted .dmg.
 
-# Contents/MacOS/OunceVaultMTP -> parent folder containing Start OunceVault MTP.command
-APP_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
-CMD="$APP_DIR/Start OunceVault MTP.command"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export DYLD_FALLBACK_LIBRARY_PATH="/opt/homebrew/lib:/usr/local/lib:/opt/local/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 
-if [ -x "$CMD" ]; then
-  exec /usr/bin/open -a Terminal "$CMD"
-else
-  /usr/bin/osascript -e 'display alert "OunceVault MTP" message "Не найден файл Start OunceVault MTP.command рядом с приложением."'
+APP_TITLE="OunceVault MTP"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RESOURCES_DIR="$(cd "$SCRIPT_DIR/../Resources" && pwd)"
+APP_SRC="$RESOURCES_DIR/app"
+SUPPORT="$HOME/Library/Application Support/OunceVault MTP"
+VENV="$SUPPORT/.venv"
+LOG="$SUPPORT/app.log"
+SETUP_LOG="$SUPPORT/setup.log"
+REQ_STAMP="$SUPPORT/requirements.sha256"
+PID_FILE="$SUPPORT/server.pid"
+PORT_FILE="$SUPPORT/server.port"
+BUILD_FILE="$SUPPORT/server.build"
+PREFERRED_PORT=8765
+
+mkdir -p "$SUPPORT" 2>/dev/null
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
+
+as_quote() { # escape for an AppleScript string literal
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+notify() {
+  /usr/bin/osascript -e "display notification \"$(as_quote "$1")\" with title \"$APP_TITLE\"" >/dev/null 2>&1 &
+}
+dialog() {
+  /usr/bin/osascript -e "display dialog \"$(as_quote "$1")\" with title \"$APP_TITLE\" buttons {\"OK\"} default button 1 with icon caution" >/dev/null 2>&1
+}
+fail() {
+  log "ERROR: $1"
+  dialog "$1"$'\n\n'"Подробности в журнале:"$'\n'"$2"
   exit 1
+}
+
+log "--- launch from: $SCRIPT_DIR"
+
+if [ ! -f "$APP_SRC/app_server.py" ] || [ ! -f "$APP_SRC/ui/index.html" ]; then
+  fail "Приложение повреждено: внутри OunceVault MTP.app не найдены файлы программы. Распакуйте архив заново." "$LOG"
 fi
+
+# Same build id as app_server.app_build_id(): sha256(app_server.py + mtp_engine.py + ui/index.html)[:16]
+BUILD_ID="$(cat "$APP_SRC/app_server.py" "$APP_SRC/mtp_engine.py" "$APP_SRC/ui/index.html" | /usr/bin/shasum -a 256 | cut -c1-16)"
+
+http_get() { /usr/bin/curl -fsS --max-time 2 "http://127.0.0.1:$1$2" 2>/dev/null; }
+is_ov_server() { http_get "$1" "/" | grep -q "<title>OunceVault MTP"; }
+server_build() { http_get "$1" "/api/version" | sed -n 's/.*"build": *"\([0-9a-f]*\)".*/\1/p'; }
+
+# Candidate ports: last used port, then the preferred one.
+PORTS=""
+[ -f "$PORT_FILE" ] && PORTS="$(cat "$PORT_FILE" 2>/dev/null)"
+PORTS="$PORTS $PREFERRED_PORT"
+# Also look for app_server.py processes listening on any port (e.g. an old copy started
+# from Terminal / "Start OunceVault MTP.command" that fell back to a random port).
+LSOF="$(command -v lsof || echo /usr/sbin/lsof)"
+if [ -x "$LSOF" ]; then
+  for pid in $(/usr/bin/pgrep -f "app_server\.py" 2>/dev/null); do
+    for lp in $("$LSOF" -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $9}' | sed 's/.*://'); do
+      PORTS="$PORTS $lp"
+    done
+  done
+fi
+PORTS="$(printf '%s\n' $PORTS | awk '!seen[$0]++' | tr '\n' ' ')"
+
+for p in $PORTS; do
+  case "$p" in ''|*[!0-9]*) continue ;; esac
+  if is_ov_server "$p"; then
+    RUNNING_BUILD="$(server_build "$p")"
+    if [ -n "$RUNNING_BUILD" ] && [ "$RUNNING_BUILD" = "$BUILD_ID" ]; then
+      log "already running on port $p (build $BUILD_ID) -> opening browser"
+      /usr/bin/open "http://127.0.0.1:$p/"
+      exit 0
+    fi
+    # Stale server from an older version: stop it so the new UI is served.
+    log "stale OunceVault MTP server on port $p (build '${RUNNING_BUILD:-none}', want $BUILD_ID) -> stopping"
+    /usr/bin/curl -fsS --max-time 3 -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$p/api/quit" >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      is_ov_server "$p" || break
+      sleep 0.3
+    done
+    if is_ov_server "$p"; then
+      OLD_PID="$("$LSOF" -nP -tiTCP:"$p" -sTCP:LISTEN 2>/dev/null | head -n 1)"
+      if [ -n "$OLD_PID" ]; then
+        log "quit did not stop pid $OLD_PID, sending TERM"
+        kill "$OLD_PID" 2>/dev/null
+        sleep 1
+        is_ov_server "$p" && kill -9 "$OLD_PID" 2>/dev/null
+      fi
+    fi
+  fi
+done
+
+# ---- Python 3 ---------------------------------------------------------------
+PY=""
+for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /usr/bin/python3 "$(command -v python3 2>/dev/null)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import sys, venv; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+if [ -z "$PY" ]; then
+  fail "Не найден Python 3. Установите его командой в Терминале: brew install python  (или скачайте с python.org), затем снова откройте OunceVault MTP." "$SETUP_LOG"
+fi
+log "python: $PY"
+
+# ---- libusb (needed for USB access to the Switch 2) ---------------------------
+has_libusb() {
+  for l in /opt/homebrew/lib/libusb-1.0.dylib /usr/local/lib/libusb-1.0.dylib /opt/local/lib/libusb-1.0.dylib \
+           /opt/homebrew/opt/libusb/lib/libusb-1.0.dylib /usr/local/opt/libusb/lib/libusb-1.0.dylib; do
+    [ -f "$l" ] && return 0
+  done
+  return 1
+}
+if ! has_libusb; then
+  BREW=""
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && BREW="$b" && break; done
+  if [ -n "$BREW" ]; then
+    notify "Устанавливаю libusb через Homebrew, это может занять пару минут..."
+    log "libusb missing -> $BREW install libusb"
+    HOMEBREW_NO_AUTO_UPDATE=1 "$BREW" install libusb >>"$SETUP_LOG" 2>&1 || log "brew install libusb failed"
+  fi
+  if ! has_libusb; then
+    log "libusb still missing"
+    notify "Не найдена libusb: установите Homebrew и выполните brew install libusb. Интерфейс откроется."
+  fi
+fi
+
+# ---- virtualenv in Application Support ---------------------------------------
+REQ_HASH="$(/usr/bin/shasum -a 256 "$APP_SRC/requirements.txt" | cut -d' ' -f1)"
+NEED_SETUP=0
+if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import usb.core' >/dev/null 2>&1; then
+  NEED_SETUP=1
+elif [ "$(cat "$REQ_STAMP" 2>/dev/null)" != "$REQ_HASH" ]; then
+  NEED_SETUP=1
+fi
+
+if [ "$NEED_SETUP" = 1 ]; then
+  notify "Первый запуск: настраиваю OunceVault MTP (нужен интернет)..."
+  log "setup: creating venv / installing requirements"
+  {
+    echo "=== setup $(date)"
+    if [ ! -x "$VENV/bin/python" ]; then
+      rm -rf "$VENV"
+      "$PY" -m venv "$VENV" || exit 11
+    fi
+    "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade pip || true
+    "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_SRC/requirements.txt" || exit 12
+    "$VENV/bin/python" -c 'import usb.core' || exit 13
+  } >>"$SETUP_LOG" 2>&1
+  rc=$?
+  if [ "$rc" != 0 ]; then
+    fail "Не удалось подготовить Python-окружение OunceVault MTP (код $rc). Проверьте подключение к интернету и откройте приложение ещё раз." "$SETUP_LOG"
+  fi
+  printf '%s' "$REQ_HASH" >"$REQ_STAMP"
+  log "setup done"
+fi
+
+# ---- release USB from macOS PTPCamera ----------------------------------------
+/usr/bin/killall -9 PTPCamera >/dev/null 2>&1
+
+# ---- start the server (no Terminal window) -----------------------------------
+cd "$APP_SRC" || exit 1
+START_LINE=$(wc -l <"$LOG" 2>/dev/null || echo 0)
+# Start in its own session so the server keeps running after this launcher exits.
+rm -f "$PID_FILE"
+SERVER_PID="$(OV_LOG="$LOG" OV_PID_FILE="$PID_FILE" "$VENV/bin/python" - "$VENV/bin/python" "$APP_SRC/app_server.py" "$PREFERRED_PORT" <<'PYEOF'
+import os, sys
+py, script, port = sys.argv[1:4]
+pid = os.fork()
+if pid > 0:
+    os.waitpid(pid, 0)
+    sys.exit(0)
+os.setsid()
+pid = os.fork()
+if pid > 0:
+    with open(os.environ["OV_PID_FILE"], "w") as f:
+        f.write(str(pid))
+    os._exit(0)
+log = os.open(os.environ["OV_LOG"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+os.dup2(log, 1)
+os.dup2(log, 2)
+devnull = os.open(os.devnull, os.O_RDONLY)
+os.dup2(devnull, 0)
+os.environ["PYTHONUNBUFFERED"] = "1"
+os.execv(py, [py, "-u", script, "--port", port, "--no-browser"])
+PYEOF
+)"
+SERVER_PID="$(cat "$PID_FILE" 2>/dev/null)"
+printf '%s' "$BUILD_ID" >"$BUILD_FILE"
+log "started server pid $SERVER_PID (build $BUILD_ID)"
+
+URL=""
+for _ in $(seq 1 80); do
+  URL="$(tail -n +"$((START_LINE + 1))" "$LOG" 2>/dev/null | sed -n 's/.*\(http:\/\/127\.0\.0\.1:[0-9][0-9]*\/\).*/\1/p' | tail -n 1)"
+  if [ -n "$URL" ]; then
+    P="$(printf '%s' "$URL" | sed -n 's#.*:\([0-9]*\)/#\1#p')"
+    if http_get "$P" "/api/version" >/dev/null; then
+      echo "$P" >"$PORT_FILE"
+      break
+    fi
+    URL=""
+  fi
+  if [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+
+if [ -z "$URL" ]; then
+  fail "OunceVault MTP не смог запуститься." "$LOG"
+fi
+
+log "ready at $URL -> opening browser"
+/usr/bin/open "$URL"
+exit 0

@@ -1,3 +1,5 @@
+#include "ov_protect.h"
+#include <stddef.h>
 // OunceVault v2B — NAND Dump (.nup/.nsp/.nsz/.xci/.xcz) Scanner, Preflight, Recovery & HOME Installer Bridge
 // Uses SeedSwap v1.13.0 engine (GPL-2.0-only, see seedswap_engine/LICENSE-SeedSwap-GPLv2).
 #include "ov_nup.h"
@@ -276,27 +278,6 @@ static bool has_path(const OvNupState *st, const char *path) {
     return false;
 }
 
-static bool extract_split_dump_base(const char *name, char *base_out, size_t outn) {
-    // Detect foo.{nup,nsp,nsz,xci,xcz}.00 / .001 / .part1
-    static const char *const exts[] = { ".nup.", ".nsp.", ".nsz.", ".xci.", ".xcz." };
-    for (const char *p = name; *p; p++) {
-        if (*p != '.') continue;
-        for (int e = 0; e < 5; e++) {
-            if (strncasecmp(p, exts[e], 5) != 0) continue;
-            const char *after = p + 5;
-            if (isdigit((unsigned char)*after) || strncasecmp(after, "part", 4) == 0) {
-                size_t len = (size_t)(p + 4 - name);
-                if (len > 0 && len < outn) {
-                    memcpy(base_out, name, len);
-                    base_out[len] = 0;
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
 static void probe_nup_item(OvNupItem *it) {
     bool is_dir = false;
     int64_t total_sz = 0;
@@ -465,78 +446,6 @@ static void probe_dump_item(OvNupItem *it, const Library *lib, const char *keys_
     }
 }
 
-static void scan_dir_rec(OvNupState *st, const Library *lib, const char *keys_path,
-                         const char *dir_path, const char *rel_prefix, int depth) {
-    if (depth > 4 || st->count >= OV_MAX_NUPS) return;
-    VfsEntry *ents = NULL;
-    int n = 0;
-    if (vfs_list(VFS_SD, dir_path, &ents, &n) != 0 || !ents) return;
-
-    for (int i = 0; i < n && st->count < OV_MAX_NUPS; i++) {
-        const char *name = ents[i].name;
-        if (!name[0] || name[0] == '.') continue;
-
-        char full[512], rel[256];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, name);
-        if (rel_prefix && rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, name);
-        else snprintf(rel, sizeof(rel), "%s", name);
-
-        if (ents[i].is_dir) {
-            if (ov_nup_is_dump_name(name)) {
-                char p00[540];
-                snprintf(p00, sizeof(p00), "%s/00", full);
-                bool d00 = false;
-                if (vfs_stat(VFS_SD, p00, &d00, NULL) == 0 && !d00) {
-                    if (!has_path(st, full)) {
-                        OvNupItem *it = &st->items[st->count++];
-                        memset(it, 0, sizeof(*it));
-                        snprintf(it->path, sizeof(it->path), "%.511s", full);
-                        snprintf(it->rel_path, sizeof(it->rel_path), "%.255s", rel);
-                        snprintf(it->filename, sizeof(it->filename), "%.159s", name);
-                        snprintf(it->name, sizeof(it->name), "%.127s", name);
-                        it->is_split = true;
-                        probe_dump_item(it, lib, keys_path);
-                    }
-                    continue;
-                }
-            }
-            scan_dir_rec(st, lib, keys_path, full, rel, depth + 1);
-        } else {
-            if (ov_nup_is_dump_name(name)) {
-                if (!has_path(st, full)) {
-                    OvNupItem *it = &st->items[st->count++];
-                    memset(it, 0, sizeof(*it));
-                    snprintf(it->path, sizeof(it->path), "%.511s", full);
-                    snprintf(it->rel_path, sizeof(it->rel_path), "%.255s", rel);
-                    snprintf(it->filename, sizeof(it->filename), "%.159s", name);
-                    snprintf(it->name, sizeof(it->name), "%.127s", name);
-                    it->is_split = false;
-                    probe_dump_item(it, lib, keys_path);
-                }
-            } else {
-                char split_base[160];
-                if (extract_split_dump_base(name, split_base, sizeof(split_base))) {
-                    char base_full[512], base_rel[256];
-                    snprintf(base_full, sizeof(base_full), "%s/%s", dir_path, split_base);
-                    if (rel_prefix && rel_prefix[0]) snprintf(base_rel, sizeof(base_rel), "%s/%s", rel_prefix, split_base);
-                    else snprintf(base_rel, sizeof(base_rel), "%s", split_base);
-                    if (!has_path(st, base_full)) {
-                        OvNupItem *it = &st->items[st->count++];
-                        memset(it, 0, sizeof(*it));
-                        snprintf(it->path, sizeof(it->path), "%.511s", base_full);
-                        snprintf(it->rel_path, sizeof(it->rel_path), "%.255s", base_rel);
-                        snprintf(it->filename, sizeof(it->filename), "%.159s", split_base);
-                        snprintf(it->name, sizeof(it->name), "%.127s", split_base);
-                        it->is_split = true;
-                        probe_dump_item(it, lib, keys_path);
-                    }
-                }
-            }
-        }
-    }
-    free(ents);
-}
-
 static int cmp_nup(const void *a, const void *b) {
     const OvNupItem *x = (const OvNupItem *)a;
     const OvNupItem *y = (const OvNupItem *)b;
@@ -581,13 +490,35 @@ void ov_nup_scan(OvNupState *st, bool user_mounted) {
         app_log("Scan: %s", st->journal_summary);
     }
 
-    // 2. Recursively scan user:/project_spider/ for .nup/.nsp/.nsz/.xci/.xcz dumps
-    if (user_mounted) {
-        Library lib;
-        memset(&lib, 0, sizeof(lib));
-        lib_load(&lib);
-        scan_dir_rec(st, &lib, st->keys_path, OV_SAFE_ZONE_ROOT, "", 0);
-        lib_free(&lib);
+    // 2. Scan root USER NAND (user:/, recursively) AND the SD card (sdmc:/, recursively) for .nup/.nsp/.nsz/.xci/.xcz dumps.
+    //    Discovery is done by the portable walker (ov_dumpscan.c); probing is unchanged.
+    {
+        OvDumpFound *found = (OvDumpFound *)calloc(OV_MAX_NUPS, sizeof(OvDumpFound));
+        int nf = 0;
+        if (found) {
+            if (user_mounted) nf = ov_dumpscan_nand("user:/", found, OV_MAX_NUPS, nf); // whole root USER NAND, incl. project_spider
+            nf = ov_dumpscan_sd("sdmc:/", found, OV_MAX_NUPS, nf);
+
+            Library lib;
+            memset(&lib, 0, sizeof(lib));
+            lib_load(&lib);
+            for (int i = 0; i < nf && st->count < OV_MAX_NUPS; i++) {
+                char vpath[512];
+                ov_nup_to_vfs_path(found[i].path, vpath, sizeof(vpath));
+                if (has_path(st, vpath)) continue;
+                OvNupItem *it = &st->items[st->count++];
+                memset(it, 0, sizeof(*it));
+                snprintf(it->path, sizeof(it->path), "%.511s", vpath);
+                snprintf(it->rel_path, sizeof(it->rel_path), "%.255s", found[i].rel_path);
+                snprintf(it->filename, sizeof(it->filename), "%.159s", found[i].filename);
+                snprintf(it->name, sizeof(it->name), "%.127s", found[i].filename);
+                it->is_split = found[i].is_split;
+                it->on_sd = found[i].on_sd;
+                probe_dump_item(it, &lib, st->keys_path);
+            }
+            lib_free(&lib);
+            free(found);
+        }
 
         if (st->count > 1) qsort(st->items, (size_t)st->count, sizeof(OvNupItem), cmp_nup);
         for (int i = 0; i < st->count; i++) {
@@ -619,7 +550,7 @@ void ov_nup_scan(OvNupState *st, bool user_mounted) {
                 if (it->matched_home_tid) {
                     snprintf(it->note, sizeof(it->note), "Update -> installed HOME title %.60s", it->matched_home_name);
                 } else if (it->matched_base_path[0]) {
-                    snprintf(it->note, sizeof(it->note), "Update -> pairs with Base dump in project_spider/");
+                    snprintf(it->note, sizeof(it->note), "Update -> pairs with Base dump in project_spider/ or on SD");
                 } else {
                     snprintf(it->note, sizeof(it->note), "Standalone Update — base %016llX not found",
                              (unsigned long long)it->title_id);
@@ -630,9 +561,18 @@ void ov_nup_scan(OvNupState *st, bool user_mounted) {
 }
 
 void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *out) {
+    ov_nup_preflight_target(st, dump_path, false, out);
+}
+
+void ov_nup_preflight_target(const OvNupState *st, const char *dump_path_in, bool to_sd, OvPreflight *out) {
     memset(out, 0, sizeof(*out));
     bool direct_home_update = false;
     out->headroom_bytes = OV_SPACE_HEADROOM;
+    char vfs_path_buf[512];
+    ov_nup_to_vfs_path(dump_path_in, vfs_path_buf, sizeof(vfs_path_buf));
+    const char *dump_path = vfs_path_buf;
+    const HomeWhere pf_where = to_sd ? HOME_SD : HOME_NAND;
+    const char *pf_label = to_sd ? "SD Card (HOME)" : "System Memory (NAND)";
     if (!dump_path || !dump_path[0]) {
         out->hard_blocked = true;
         snprintf(out->hard_reason, sizeof(out->hard_reason), "No file selected.");
@@ -666,11 +606,11 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
 
     int64_t nand_free = -1;
     char space_err[160] = "";
-    bool nand_ok = home_where_ready(HOME_NAND, &nand_free, space_err, sizeof(space_err));
+    bool nand_ok = home_where_ready(pf_where, &nand_free, space_err, sizeof(space_err));
     out->free_bytes = (nand_ok && nand_free > 0) ? (uint64_t)nand_free : 0;
 
     if (out->format == OV_DUMP_NUP) {
-        snprintf(out->storage_label, sizeof(out->storage_label), "System Memory (NAND)");
+        snprintf(out->storage_label, sizeof(out->storage_label), "%s", pf_label);
         out->keys_ok = true;
         out->required_bytes = (uint64_t)total_sz;
 
@@ -744,7 +684,8 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
             out->space_ok = false;
             if (!out->hard_blocked) {
                 out->hard_blocked = true;
-                snprintf(out->hard_reason, sizeof(out->hard_reason), "%.190s", space_err[0] ? space_err : "NAND HOME storage not ready.");
+                if (space_err[0]) snprintf(out->hard_reason, sizeof(out->hard_reason), "%.190s", space_err);
+                else snprintf(out->hard_reason, sizeof(out->hard_reason), "%s storage is not ready.", pf_label);
             }
         } else {
             out->space_ok = ((uint64_t)nand_free >= out->required_bytes + out->headroom_bytes);
@@ -754,12 +695,13 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
                 fmt_bytes(nand_free, free_s, sizeof(free_s));
                 out->hard_blocked = true;
                 snprintf(out->hard_reason, sizeof(out->hard_reason),
-                         "Not enough NAND space: need %s (incl. 128 MB headroom), have %s free.", need_s, free_s);
+                         "Not enough %s space: need %s (incl. 128 MB headroom), have %s free.",
+                         to_sd ? "SD Card" : "NAND", need_s, free_s);
             }
         }
     } else {
         // Encrypted container: NSP / NSZ / XCI / XCZ
-        snprintf(out->storage_label, sizeof(out->storage_label), "System Memory (NAND)");
+        snprintf(out->storage_label, sizeof(out->storage_label), "%s", pf_label);
         out->required_bytes = (uint64_t)total_sz;
 
         char keys_path[128] = "";
@@ -894,7 +836,6 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
                             out->patch_without_base = false;
                             direct_home_update = true;
                             out->required_bytes = (uint64_t)total_sz;
-                            snprintf(out->storage_label, sizeof(out->storage_label), "System Memory (NAND)");
                             pf_add_warn(out, "Will update installed HOME title directly (no base dump needed).");
                         } else if (!out->paired_base_path[0]) {
                             out->patch_without_base = true;
@@ -929,8 +870,16 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
 
         int64_t sd_free = vfs_free_space(VFS_SD);
         bool nand_fits = nand_ok && nand_free >= 0 && ((uint64_t)nand_free >= out->required_bytes + out->headroom_bytes);
-        bool sd_fits = direct_home_update || (sd_free < 0) || ((uint64_t)sd_free >= out->required_bytes + out->headroom_bytes);
+        // SD target: the installed contents land on the SD card itself, so the SD Card HOME free
+        // space (nand_free above, queried for pf_where) already covers it; no separate staging check.
+        bool sd_fits = to_sd || direct_home_update || (sd_free < 0) || ((uint64_t)sd_free >= out->required_bytes + out->headroom_bytes);
         out->space_ok = nand_fits && sd_fits;
+        if (!nand_ok && !out->hard_blocked) {
+            out->space_ok = false;
+            out->hard_blocked = true;
+            if (space_err[0]) snprintf(out->hard_reason, sizeof(out->hard_reason), "%.190s", space_err);
+            else snprintf(out->hard_reason, sizeof(out->hard_reason), "%s storage is not ready.", pf_label);
+        }
         if (!out->space_ok && !out->hard_blocked) {
             char need_s[32], free_s[32];
             fmt_bytes((int64_t)(out->required_bytes + out->headroom_bytes), need_s, sizeof(need_s));
@@ -938,7 +887,8 @@ void ov_nup_preflight(const OvNupState *st, const char *dump_path, OvPreflight *
                 fmt_bytes(nand_free > 0 ? nand_free : 0, free_s, sizeof(free_s));
                 out->hard_blocked = true;
                 snprintf(out->hard_reason, sizeof(out->hard_reason),
-                         "Not enough NAND space: need %s (incl. 128 MB headroom), have %s free.", need_s, free_s);
+                         "Not enough %s space: need %s (incl. 128 MB headroom), have %s free.",
+                         to_sd ? "SD Card" : "NAND", need_s, free_s);
             } else {
                 fmt_bytes(sd_free, free_s, sizeof(free_s));
                 out->hard_blocked = true;
@@ -979,7 +929,7 @@ bool ov_nup_deploy_plugin(OvNupState *st, char *msg, size_t msgn) {
 }
 
 static bool install_encrypted_to_home(Library *lib, const char *dump_path, const char *update_path,
-                                      const char *keys_path, char *out_msg, size_t msgn) {
+                                      const char *keys_path, bool to_sd, char *out_msg, size_t msgn) {
     char *keys = (keys_path && keys_path[0]) ? keys_read(keys_path) : NULL;
     if (!keys) {
         snprintf(out_msg, msgn,
@@ -1020,7 +970,7 @@ static bool install_encrypted_to_home(Library *lib, const char *dump_path, const
     // This avoids SD staging and avoids program_rebuild()/code_pfs() which rejects BKTR patch NCAs.
     HomeTarget target;
     memset(&target, 0, sizeof(target));
-    target.where = HOME_NAND;
+    target.where = to_sd ? HOME_SD : HOME_NAND;
     target.files = HOME_FILES_DUMP;
     target.stub_package = false;
 
@@ -1061,11 +1011,12 @@ static bool install_encrypted_to_home(Library *lib, const char *dump_path, const
     int bl_res = ov_blacklist_auto_clear_on_install(bl_note, sizeof(bl_note));
     char sz[32];
     fmt_bytes(hres.bytes, sz, sizeof(sz));
-    snprintf(out_msg, msgn, "Installed '%s' (%016llX %s, %s%s) directly to HOME!%s%s",
+    snprintf(out_msg, msgn, "Installed '%s' (%016llX %s, %s%s) directly to HOME%s!%s%s",
              hres.name[0] ? hres.name : "Game",
              (unsigned long long)hres.app_id,
              hres.display_version[0] ? hres.display_version : "v0",
              sz, dlc_note,
+             to_sd ? " on SD Card" : "",
              (bl_res == 1 && bl_note[0]) ? " " : "",
              (bl_res == 1 && bl_note[0]) ? bl_note : "");
     app_log("HOME direct install OK: %s", out_msg);
@@ -1076,7 +1027,19 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
                                  OvNupProgressFn cb, void *ctx,
                                  bool *out_need_restart,
                                  char *out_msg, size_t msgn) {
+    return ov_nup_install_path_to_home_target(st, nup_path, false, cb, ctx, out_need_restart, out_msg, msgn);
+}
+
+bool ov_nup_install_path_to_home_target(OvNupState *st, const char *nup_path_in, bool to_sd,
+                                       OvNupProgressFn cb, void *ctx,
+                                       bool *out_need_restart,
+                                       char *out_msg, size_t msgn) {
     if (out_need_restart) *out_need_restart = false;
+    char vfs_path_buf[512];
+    ov_nup_to_vfs_path(nup_path_in, vfs_path_buf, sizeof(vfs_path_buf));
+    const char *nup_path = vfs_path_buf;
+    const HomeWhere inst_where = to_sd ? HOME_SD : HOME_NAND;
+    const char *inst_label = to_sd ? "SD Card (HOME)" : "System Memory (NAND)";
     if (!g_ss_inited || !nup_path || !nup_path[0]) {
         snprintf(out_msg, msgn, "Installer engine not ready or empty dump path.");
         return false;
@@ -1221,10 +1184,10 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
                          (unsigned long long)base_tid);
                 goto done;
             }
-            ok = install_encrypted_to_home(&lib, base_path, nup_path, keys_path, out_msg, msgn);
+            ok = install_encrypted_to_home(&lib, base_path, nup_path, keys_path, to_sd, out_msg, msgn);
             goto done;
         }
-        ok = install_encrypted_to_home(&lib, nup_path, NULL, keys_path, out_msg, msgn);
+        ok = install_encrypted_to_home(&lib, nup_path, NULL, keys_path, to_sd, out_msg, msgn);
         goto done;
     }
 
@@ -1258,7 +1221,7 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
     }
 
     int64_t free_b = -1;
-    if (!home_where_ready(HOME_NAND, &free_b, err, sizeof(err))) {
+    if (!home_where_ready(inst_where, &free_b, err, sizeof(err))) {
         snprintf(out_msg, msgn, "%.390s", err);
         goto done;
     }
@@ -1267,7 +1230,7 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
         char need_s[32], free_s[32];
         fmt_bytes((int64_t)(need + OV_SPACE_HEADROOM), need_s, sizeof(need_s));
         fmt_bytes(free_b, free_s, sizeof(free_s));
-        snprintf(out_msg, msgn, "Not enough System Memory (NAND): need %s (incl. 128 MB headroom), have %s free.", need_s, free_s);
+        snprintf(out_msg, msgn, "Not enough %s: need %s (incl. 128 MB headroom), have %s free.", inst_label, need_s, free_s);
         goto done;
     }
 
@@ -1279,9 +1242,9 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
     plat_keep_awake(true);
     if (plan.addons > 0) {
         set_sub_progress(0.00f, 0.85f);
-        ok = nup_home_install(&lib, &plan, HOME_NAND, keys_path, &style, ss_sub_progress, &res, err, sizeof(err));
+        ok = nup_home_install(&lib, &plan, inst_where, keys_path, &style, ss_sub_progress, &res, err, sizeof(err));
     } else {
-        ok = nup_home_install(&lib, &plan, HOME_NAND, keys_path, &style, ss_progress_bridge, &res, err, sizeof(err));
+        ok = nup_home_install(&lib, &plan, inst_where, keys_path, &style, ss_progress_bridge, &res, err, sizeof(err));
     }
 
 
@@ -1311,12 +1274,12 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
             char sz[32];
             fmt_bytes(res.bytes + dinfo.bytes, sz, sizeof(sz));
             if (dr > 0) {
-                snprintf(out_msg, msgn, "Installed %s (%016llX, %s) + %d DLC to HOME in System Memory (NAND)!",
-                         res.name, (unsigned long long)res.app_id, sz, dr);
+                snprintf(out_msg, msgn, "Installed %s (%016llX, %s) + %d DLC to HOME in %s!",
+                         res.name, (unsigned long long)res.app_id, sz, dr, inst_label);
                 app_log("Installed .nup with %d DLC: %s", dr, out_msg);
             } else {
-                snprintf(out_msg, msgn, "Installed %s (%016llX, %s) to HOME in System Memory (NAND)!",
-                         res.name, (unsigned long long)res.app_id, sz);
+                snprintf(out_msg, msgn, "Installed %s (%016llX, %s) to HOME in %s!",
+                         res.name, (unsigned long long)res.app_id, sz, inst_label);
                 app_log("Installed .nup (0 new DLC added): %s", out_msg);
             }
         }
@@ -1324,8 +1287,8 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
         plat_keep_awake(false);
         char sz[32];
         fmt_bytes(res.bytes, sz, sizeof(sz));
-        snprintf(out_msg, msgn, "Installed %s (%016llX, %s) to HOME in System Memory (NAND)!",
-                 res.name, (unsigned long long)res.app_id, sz);
+        snprintf(out_msg, msgn, "Installed %s (%016llX, %s) to HOME in %s!",
+                 res.name, (unsigned long long)res.app_id, sz, inst_label);
         app_log("Installed .nup: %s", out_msg);
     }
 
@@ -1485,6 +1448,7 @@ bool ov_nup_save_log(char *out_path, size_t pathn, char *out_msg, size_t msgn) {
 }
 
 static bool rmtree_safe(const char *path) {
+    if (ov_path_is_delete_protected(path, NULL, 0)) return false;
     DIR *d = opendir(path);
     if (!d) return unlink(path) == 0;
     struct dirent *de;
@@ -1502,7 +1466,8 @@ static bool rmtree_safe(const char *path) {
 }
 
 bool ov_nup_delete_source(const char *nup_path, char *err, size_t errn) {
-    if (!nup_path || !ov_can_delete_path(nup_path)) {
+    if (nup_path && ov_path_is_delete_protected(nup_path, err, errn)) return false;
+    if (!nup_path || !(ov_can_delete_path(nup_path) || ov_is_root_user_nand_child(nup_path))) {
         snprintf(err, errn, "Refused: path is outside user:/project_spider/ safe zone.");
         return false;
     }
@@ -1530,20 +1495,30 @@ bool ov_nup_delete_source(const char *nup_path, char *err, size_t errn) {
 }
 
 
-bool ov_nup_nand_home_free(uint64_t *out_free) {
+bool ov_nup_home_free_for(bool to_sd, uint64_t *out_free) {
     if (!out_free) return false;
     *out_free = 0;
     if (!g_ss_inited) return false;
     int64_t fb = -1;
     char err[128] = "";
-    if (!home_where_ready(HOME_NAND, &fb, err, sizeof(err)) || fb < 0) return false;
+    if (!home_where_ready(to_sd ? HOME_SD : HOME_NAND, &fb, err, sizeof(err)) || fb < 0) return false;
     *out_free = (uint64_t)fb;
     return true;
+}
+
+bool ov_nup_nand_home_free(uint64_t *out_free) {
+    return ov_nup_home_free_for(false, out_free);
 }
 
 bool ov_nup_install_stream_to_home(struct NupStream *stream,
                                    OvNupProgressFn cb, void *ctx,
                                    char *out_msg, size_t msgn) {
+    return ov_nup_install_stream_to_home_target(stream, false, cb, ctx, out_msg, msgn);
+}
+
+bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
+                                         OvNupProgressFn cb, void *ctx,
+                                         char *out_msg, size_t msgn) {
     if (!g_ss_inited || !stream) {
         snprintf(out_msg, msgn, "Installer engine not ready or null stream.");
         if (stream) nup_stream_fail(stream, out_msg);
@@ -1571,6 +1546,8 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     char romfs[SS_PATH_MAX + 80] = "";
     char stub[96] = "";
     HomePrebuild *pb = NULL;
+    const HomeWhere where = to_sd ? HOME_SD : HOME_NAND;
+    const char *where_label = to_sd ? "SD Card (HOME)" : "System Memory (NAND)";
 
     if (lib.journal_pending) {
         snprintf(out_msg, msgn, "Unfinished switch journal pending. Clear journal before streaming.");
@@ -1598,7 +1575,8 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
         goto done;
     }
 
-    // Direct USB-C streaming writes the RomFS straight into the NAND HOME placeholder
+    // Direct USB-C streaming writes the RomFS straight into the HOME placeholder
+    // (NAND or SD Card content storage, chosen by `where`)
     // (convert_run_stream(..., direct_home = true) -> home_prebuild_write). Nothing of the
     // game data is staged on the SD card, so the SD check must only cover the small ExeFS /
     // control files, exactly as nup_home_install() does for a .nup already on the card.
@@ -1613,8 +1591,8 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     }
 
     int64_t free_b = -1;
-    if (!home_where_ready(HOME_NAND, &free_b, err, sizeof(err))) {
-        snprintf(out_msg, msgn, "%.390s", err);
+    if (!home_where_ready(where, &free_b, err, sizeof(err))) {
+        snprintf(out_msg, msgn, "%s: %.360s", where_label, err[0] ? err : "storage is not available.");
         nup_stream_fail(stream, out_msg);
         goto done;
     }
@@ -1623,7 +1601,7 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
         char need_s[32], free_s[32];
         fmt_bytes((int64_t)(need + OV_SPACE_HEADROOM), need_s, sizeof(need_s));
         fmt_bytes(free_b, free_s, sizeof(free_s));
-        snprintf(out_msg, msgn, "Not enough NAND space: need %s, have %s free.", need_s, free_s);
+        snprintf(out_msg, msgn, "Not enough space on %s: need %s, have %s free.", where_label, need_s, free_s);
         nup_stream_fail(stream, out_msg);
         goto done;
     }
@@ -1635,10 +1613,10 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", dir);
     snprintf(romfs, sizeof(romfs), "%s/romfs.bin", dir);
 
-    pb = home_prebuild_start(HOME_NAND, c->program_id, c->romfs_size,
+    pb = home_prebuild_start(where, c->program_id, c->romfs_size,
                              home_prebuild_code_room(c->code_image_size), err, sizeof(err));
     if (!pb) {
-        snprintf(out_msg, msgn, "%.390s", err[0] ? err : "Failed to allocate NAND placeholder.");
+        snprintf(out_msg, msgn, "%.390s", err[0] ? err : "Failed to allocate the HOME placeholder.");
         nup_stream_fail(stream, out_msg);
         goto done;
     }
@@ -1658,7 +1636,7 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
     }
     if (!home_prebuild_finish_data(pb, err, sizeof(err))) {
         plat_keep_awake(false);
-        snprintf(out_msg, msgn, "%.390s", err[0] ? err : "Failed to finalize NAND placeholder.");
+        snprintf(out_msg, msgn, "%.390s", err[0] ? err : "Failed to finalize the HOME placeholder.");
         nup_stream_fail(stream, out_msg);
         goto done;
     }
@@ -1677,9 +1655,11 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
 
     HomeTarget t;
     memset(&t, 0, sizeof(t));
-    t.where = HOME_NAND;
+    t.where = where;
     t.files = HOME_FILES_LIBRARY;
-    t.stub_package = false;
+    /* Same as nup_home_install(): inert for HOME_FILES_LIBRARY (stub_package only matters
+       for HOME_FILES_DUMP), kept identical so both install paths behave the same. */
+    t.stub_package = (where == HOME_SD);
     t.exefs = exefs;
     t.romfs = romfs;
     t.prebuild = pb;
@@ -1701,11 +1681,22 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
 
     char sz[32];
     fmt_bytes(hres.bytes, sz, sizeof(sz));
-    snprintf(out_msg, msgn, "Direct-streamed %s (%016llX, %s) to HOME!%s%s",
+    snprintf(out_msg, msgn, "Direct-streamed %s (%016llX, %s) to HOME on %s!%s%s",
              hres.name[0] ? hres.name : cres.name,
-             (unsigned long long)hres.app_id, sz,
+             (unsigned long long)hres.app_id, sz, where_label,
              bl_note[0] ? " " : "", bl_note);
-    app_log("USB Direct Stream: %s", out_msg);
+    if (plan.addons > 0) {
+        /* Direct streaming writes the game RomFS straight into HOME in one forward pass.
+           Bundled add-ons are separate contents that home_dlc_add() installs from a .nup
+           file on storage, which a stream does not leave behind, so they are not installed. */
+        size_t used = strlen(out_msg);
+        if (used < msgn)
+            snprintf(out_msg + used, msgn - used,
+                     " WARNING: %d bundled DLC add-on(s) in this .nup were NOT installed. Copy the .nup to user:/project_spider/ and install it from the NUP tab to add them.",
+                     plan.addons);
+        app_log("USB Direct Stream: %d bundled DLC add-on(s) were not installed (streaming installs the game only)", plan.addons);
+    }
+    app_log("USB Direct Stream -> %s: %s", where_label, out_msg);
 
 done:
     nup_stream_drain(stream);
@@ -1754,6 +1745,13 @@ bool ov_nup_install_to_home(OvNupState *st, int idx, OvNupProgressFn cb, void *c
 }
 bool ov_nup_install_path_to_home(OvNupState *st, const char *p, OvNupProgressFn cb, void *ctx, bool *nr, char *m, size_t mn) {
     (void)st; (void)p; (void)cb; (void)ctx; if (nr) *nr = false; snprintf(m, mn, "Host preview"); return true;
+}
+bool ov_nup_install_path_to_home_target(OvNupState *st, const char *p, bool to_sd, OvNupProgressFn cb, void *ctx, bool *nr, char *m, size_t mn) {
+    (void)to_sd; return ov_nup_install_path_to_home(st, p, cb, ctx, nr, m, mn);
+}
+void ov_nup_preflight_target(const OvNupState *st, const char *p, bool to_sd, OvPreflight *out) {
+    ov_nup_preflight(st, p, out);
+    snprintf(out->storage_label, sizeof(out->storage_label), "%s", to_sd ? "SD Card (HOME)" : "System Memory (NAND)");
 }
 bool ov_nup_home_remove(OvNupState *st, int idx, char *m, size_t mn) { (void)st; (void)idx; snprintf(m, mn, "Host preview"); return true; }
 bool ov_nup_home_repair(OvNupState *st, int idx, char *m, size_t mn) { (void)st; (void)idx; snprintf(m, mn, "Host preview"); return true; }

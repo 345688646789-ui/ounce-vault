@@ -8,6 +8,7 @@
 #include "ov_kaihen.h"
 #include "ov_modinst.h"
 #include "ov_types.h"
+#include "ov_move.h"
 
 typedef enum {
     V2_TAB_USB = 0,
@@ -38,6 +39,8 @@ typedef enum {
     V2_MODAL_MOD_PICK,
     V2_MODAL_MOD_POST,
     V2_MODAL_CONFIRM_MOD_UNINSTALL,
+    V2_MODAL_CONFIRM_USER_ROOT,
+    V2_MODAL_CONFIRM_USER_ROOT_USB,
 } V2Modal;
 
 typedef struct {
@@ -56,6 +59,13 @@ typedef struct {
     int  pending_remove_home_idx;
 
     bool usb_running;
+    bool files_root_user_confirmed; // Files tab: warning accepted this session
+    bool usb_root_user_on;          // USB tab opt-in, OFF every boot
+    int  files_root_return_tab;     // Files storage to restore if warning is cancelled
+    bool files_move_active;         // Files tab: an item is picked up for moving
+    bool files_move_is_dir;
+    char files_move_src[OV_MAX_PATH];
+    char files_move_name[256];
     bool usb_failed;
     bool nextload_supported;
 
@@ -101,6 +111,7 @@ typedef struct {
     int               pending_kh_plugin_idx;
 
     bool              pending_auto_delete;
+    bool              install_to_sd;      // Games tab target: false = NAND (HOME), true = SD Card (HOME)
     bool              pending_is_queue;
     int               pending_queue_count;
     uint64_t          pending_queue_need;

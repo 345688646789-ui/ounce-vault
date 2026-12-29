@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define OV_MAX_NUPS 64
+#define OV_MAX_NUPS 128
 #define OV_MAX_HOME 64
 
 #define OV_DEFAULT_KEYS_SD_PATH "/switch/ouncevault/prod.keys"
@@ -65,6 +65,7 @@ typedef struct {
     char         matched_home_name[96];
     char         matched_base_path[512]; // For standalone Update: matching base dump in project_spider/
     bool         queued;          // Marked for batch install queue
+    bool         on_sd;           // Source lives on the SD card (sdmc:/...), else NAND user:/project_spider/
     char         note[128];       // Diagnostic note if invalid, missing keys, or DLC
 } OvNupItem;
 
@@ -153,6 +154,13 @@ bool ov_nup_install_stream_to_home(struct NupStream *stream,
                                    OvNupProgressFn cb, void *ctx,
                                    char *out_msg, size_t msgn);
 bool ov_nup_nand_home_free(uint64_t *out_free);
+/* Same as ov_nup_install_stream_to_home(), but to_sd selects SD Card (HOME) instead of
+   System Memory (NAND). The game still appears on the HOME menu either way. */
+bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
+                                         OvNupProgressFn cb, void *ctx,
+                                         char *out_msg, size_t msgn);
+/* Free space of the HOME title storage: SD Card (HOME) when to_sd, else NAND. */
+bool ov_nup_home_free_for(bool to_sd, uint64_t *out_free);
 bool ov_nup_init(OvNupState *st);
 void ov_nup_exit(void);
 void ov_nup_scan(OvNupState *st, bool user_mounted);
@@ -166,6 +174,35 @@ bool ov_nup_install_path_to_home(OvNupState *st, const char *nup_path,
                                  OvNupProgressFn cb, void *ctx,
                                  bool *out_need_restart,
                                  char *out_msg, size_t msgn);
+/* Same, but to_sd installs to SD Card (HOME) instead of System Memory (NAND).
+   nup_path may be "user:/...", "sdmc:/..." or an SD-relative "/..." path. */
+bool ov_nup_install_path_to_home_target(OvNupState *st, const char *nup_path, bool to_sd,
+                                       OvNupProgressFn cb, void *ctx,
+                                       bool *out_need_restart,
+                                       char *out_msg, size_t msgn);
+/* Preflight against the chosen HOME target (to_sd = SD Card HOME). */
+void ov_nup_preflight_target(const OvNupState *st, const char *dump_path, bool to_sd, OvPreflight *out);
+
+/* Portable dump discovery (source/ov_dumpscan.c). */
+typedef struct {
+    char path[512];       // stdio path: "user:/project_spider/..." or "sdmc:/..."
+    char rel_path[256];
+    char filename[160];
+    bool on_sd;
+    bool is_split;
+} OvDumpFound;
+int  ov_dumpscan_nand(const char *root, OvDumpFound *out, int cap, int count);
+int  ov_dumpscan_sd(const char *sd_root, OvDumpFound *out, int cap, int count);
+bool ov_dump_name_is_dump(const char *name);
+bool ov_dump_split_base(const char *name, char *base_out, size_t outn);
+bool ov_sd_scan_skip_dir(const char *name, int parent_depth);
+bool ov_nup_is_appledouble(const char *name);
+/* "sdmc:/x" -> "/x" (installer vfs SD path); other paths unchanged. */
+void ov_nup_to_vfs_path(const char *in, char *out, size_t n);
+/* True for "sdmc:..." or SD-relative "/..." paths. */
+bool ov_nup_path_is_sd(const char *path);
+/* SD-relative "/x" -> "sdmc:/x"; other paths unchanged. */
+void ov_nup_display_path(const char *path, char *out, size_t n);
 bool ov_nup_home_remove(OvNupState *st, int home_idx, char *msg, size_t msgn);
 bool ov_nup_home_repair(OvNupState *st, int home_idx, char *msg, size_t msgn);
 bool ov_nup_clear_journal(OvNupState *st, char *msg, size_t msgn);

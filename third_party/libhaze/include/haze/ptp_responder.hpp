@@ -96,6 +96,7 @@ namespace haze {
             Result SendObjectInfo(PtpDataParser &dp);
             Result SendObject(PtpDataParser &dp);
             Result DeleteObject(PtpDataParser &dp);
+            Result MoveObject(PtpDataParser &dp);
 
             /* MTP operations. */
             Result GetObjectPropsSupported(PtpDataParser &dp);
@@ -104,6 +105,12 @@ namespace haze {
             Result SetObjectPropValue(PtpDataParser &dp);
             Result GetObjectPropList(PtpDataParser &dp);
             Result SendObjectPropList(PtpDataParser &dp);
+
+            /* Android 64-bit partial & OunceVault SHA-256 operations. */
+            Result GetPartialObject64(PtpDataParser &dp);
+            Result SendPartialObject(PtpDataParser &dp);
+            Result TruncateObject(PtpDataParser &dp);
+            Result OvGetObjectSha256(PtpDataParser &dp);
 
             void WriteCallbackSession(CallbackType type);
             void WriteCallbackFile(CallbackType type, const char* name);

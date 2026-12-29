@@ -19,9 +19,15 @@ typedef struct {
 #define sha256_final   ov_sha256_final
 #define sha256_oneshot ov_sha256_oneshot
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 void sha256_init(Sha256Ctx *ctx);
 void sha256_update(Sha256Ctx *ctx, const void *data, size_t len);
 void sha256_final(Sha256Ctx *ctx, uint8_t out_hash[32]);
 void sha256_oneshot(const void *data, size_t len, uint8_t out_hash[32]);
 
+#ifdef __cplusplus
+}
+#endif
 #endif /* SW2_SHA256_H */

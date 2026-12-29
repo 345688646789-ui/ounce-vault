@@ -158,7 +158,7 @@ def main(argv=None) -> int:
                 raise MtpError("Укажите существующий .nup файл для прямой установки")
             sid = resolve_storage(client, "stream")
             name = os.path.basename(args.nup_path)
-            client.send_file(sid, ROOT_PARENT, args.nup_path, remote_name=name, progress_cb=make_progress("Direct " + name))
+            client.send_direct_nup_resumable(sid, args.nup_path, remote_name=name, progress_cb=make_progress("Direct " + name))
         elif args.cmd == "push":
             sid = resolve_storage(client, args.storage)
             parent_h, entry = client.resolve_path(sid, args.remote_dir)

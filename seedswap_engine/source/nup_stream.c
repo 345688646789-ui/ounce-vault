@@ -56,8 +56,12 @@ void nup_stream_init(NupStream *s, const char *name, uint64_t size) {
     memset(s, 0, sizeof(*s));
     mutexInit(&s->mutex);
     condvarInit(&s->cv);
+    sha256_init(&s->sha_ctx);
+    s->sha_bytes = 0;
+    s->paused = false;
     snprintf(s->name, sizeof(s->name), "%s", name ? name : "stream.nup");
-    s->size = size;
+    s->size_known = size != 0 && size != NUP_STREAM_SIZE_UNKNOWN;
+    s->size = s->size_known ? size : NUP_STREAM_SIZE_UNKNOWN;
     nup_stream_cleanup_stale();
     s->ring = malloc(NUP_STREAM_RING_SIZE);
     s->history = malloc(NUP_STREAM_HISTORY_SIZE);
@@ -70,8 +74,11 @@ void nup_stream_destroy(NupStream *s) {
     free(s->ring);
     free(s->history);
     free(s->toc_data);
-    for (size_t i = 0; i < s->span_count; i++) free(s->spans[i].data);
     free(s->spans);
+    if (s->preloads) {
+        for (size_t i = 0; i < s->preload_count; i++) free(s->preloads[i].data);
+        free(s->preloads);
+    }
     memset(s, 0, sizeof(*s));
 }
 
@@ -88,13 +95,32 @@ void nup_stream_fail(NupStream *s, const char *reason) {
     mutexUnlock(&s->mutex);
 }
 
+void nup_stream_set_size(NupStream *s, uint64_t size) {
+    if (!s || !size || size == NUP_STREAM_SIZE_UNKNOWN) return;
+    mutexLock(&s->mutex);
+    if (s->write_pos > size) {
+        fail_locked(s, "The NUP transport sent more data than the declared file size.");
+    } else {
+        s->size = size;
+        s->size_known = true;
+    }
+    wake(s);
+    mutexUnlock(&s->mutex);
+}
+
 void nup_stream_finish(NupStream *s) {
     mutexLock(&s->mutex);
     s->eof = true;
-    if (s->write_pos != s->size && !s->error[0])
-        snprintf(s->error, sizeof(s->error), "The NUP ended at %llu of %llu bytes.",
-                 (unsigned long long)s->write_pos, (unsigned long long)s->size);
-    s->failed = s->write_pos != s->size;
+    if (!s->size_known) {
+        /* The host never declared a size: the transfer length is the file size. */
+        s->size = s->write_pos;
+        s->size_known = true;
+    } else if (s->write_pos != s->size && !s->failed) {
+        if (!s->error[0])
+            snprintf(s->error, sizeof(s->error), "The NUP ended at %llu of %llu bytes.",
+                     (unsigned long long)s->write_pos, (unsigned long long)s->size);
+        s->failed = true;
+    }
     wake(s);
     mutexUnlock(&s->mutex);
 }
@@ -246,8 +272,12 @@ static void spill_leaving(NupStream *s, uint64_t from, uint64_t to, bool skipped
                 NupStreamSpan *sp = &s->spans[i];
                 if (!sp->size) continue;
                 uint64_t a = sp->off, b = sp->off + sp->size;
-                if (a <= best_end && b > best_end && a < to) {
-                    best_end = b < to ? b : to;
+                /* Clamp to the range being dropped before comparing. Otherwise a span
+                   that ends after `to` kept setting best_end = to without growing it,
+                   and this loop spun forever while holding the stream mutex (freeze). */
+                uint64_t nb = b < to ? b : to;
+                if (a <= best_end && nb > best_end && a < to) {
+                    best_end = nb;
                     grew = true;
                 }
             }
@@ -261,8 +291,6 @@ static bool prepare_span(NupStream *s, size_t index, uint64_t off, uint64_t size
     NupStreamSpan *sp = &s->spans[index];
     sp->off = off;
     sp->size = size;
-    sp->data = NULL;
-    sp->filled = 0;
     return true;
 }
 
@@ -303,14 +331,6 @@ bool nup_stream_prepare(NupStream *s, Nup *n, char *err, size_t errn) {
     return ok;
 }
 
-static NupStreamSpan *find_span(NupStream *s, uint64_t off, size_t n) {
-    for (size_t i = 0; i < s->span_count; i++) {
-        NupStreamSpan *sp = &s->spans[i];
-        if (sp->data && off >= sp->off && off + n <= sp->off + sp->size) return sp;
-    }
-    return NULL;
-}
-
 static void drop_locked(NupStream *s, uint64_t to, bool skipped) {
     if (to > s->read_pos) spill_leaving(s, s->read_pos, to, skipped);
     uint64_t take = to - s->read_pos;
@@ -323,6 +343,79 @@ static uint64_t stream_rd64(const uint8_t *p) {
     uint64_t v = 0;
     for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
     return v;
+}
+
+static bool preload_read_locked(const NupStream *s, uint64_t off, void *buf, size_t n) {
+    if (!s || !s->preload_count || !n) return false;
+    size_t done = 0;
+    while (done < n) {
+        uint64_t cur = off + done;
+        const NupStreamPreload *hit = NULL;
+        for (size_t i = 0; i < s->preload_count; i++) {
+            const NupStreamPreload *p = &s->preloads[i];
+            if (cur >= p->off && cur < p->off + p->len) {
+                hit = p;
+                break;
+            }
+        }
+        if (!hit) return false;
+        uint64_t avail = (hit->off + hit->len) - cur;
+        size_t take = (n - done < avail) ? (n - done) : (size_t)avail;
+        if (buf) memcpy((uint8_t *)buf + done, hit->data + (cur - hit->off), take);
+        done += take;
+    }
+    return true;
+}
+
+static bool preload_covers_locked(const NupStream *s, uint64_t off, uint64_t len) {
+    if (!len || len > NUP_STREAM_PRELOAD_MAX_BYTES) return false;
+    return preload_read_locked(s, off, NULL, (size_t)len);
+}
+
+static void check_trailer_failfast_locked(NupStream *s) {
+    if (s->header_checked || s->head_filled < 0x18 || s->failed) return;
+    s->header_checked = true;
+    if (memcmp(s->head, "NUP\x01", 4) != 0) return;
+    uint64_t toc_off = stream_rd64(s->head + 8);
+    uint64_t toc_bytes = stream_rd64(s->head + 0x10);
+    if (toc_off > NUP_STREAM_TRAILER_FAILFAST_OFF && toc_bytes >= 0x30) {
+        if (!preload_covers_locked(s, toc_off, toc_bytes)) {
+            app_log("MTP stream: trailer-TOC .nup detected (toc_off=%llu, toc_size=%llu) without pre-seeded trailer; failing fast",
+                    (unsigned long long)toc_off, (unsigned long long)toc_bytes);
+            fail_locked(s, "This .nup has its file table at the end of the file. Stream it with the OunceVault MTP companion app, or copy it to the SD card and install from there.");
+        }
+    }
+}
+
+bool nup_stream_preload(NupStream *s, uint64_t off, const void *data, size_t len) {
+    if (!s || !data || !len) return false;
+    mutexLock(&s->mutex);
+    if (s->preload_count >= NUP_STREAM_PRELOAD_MAX_SLICES ||
+        len > NUP_STREAM_PRELOAD_MAX_BYTES ||
+        s->preload_bytes > NUP_STREAM_PRELOAD_MAX_BYTES - len) {
+        mutexUnlock(&s->mutex);
+        return false;
+    }
+    uint8_t *copy = malloc(len);
+    if (!copy) {
+        mutexUnlock(&s->mutex);
+        return false;
+    }
+    memcpy(copy, data, len);
+    NupStreamPreload *next = realloc(s->preloads, (s->preload_count + 1) * sizeof(*next));
+    if (!next) {
+        free(copy);
+        mutexUnlock(&s->mutex);
+        return false;
+    }
+    s->preloads = next;
+    s->preloads[s->preload_count].off = off;
+    s->preloads[s->preload_count].len = len;
+    s->preloads[s->preload_count].data = copy;
+    s->preload_count++;
+    s->preload_bytes += len;
+    mutexUnlock(&s->mutex);
+    return true;
 }
 
 static void cache_toc(NupStream *s, uint64_t off, const void *buf, size_t n) {
@@ -347,7 +440,7 @@ static void cache_toc(NupStream *s, uint64_t off, const void *buf, size_t n) {
 }
 
 static size_t history_read(NupStream *s, uint64_t off, void *buf, size_t n) {
-    if (!s->history_len || off < s->history_start || off >= s->read_pos) return 0;
+    if (!s->history_len || off < s->history_start || off >= s->history_start + s->history_len || off >= s->read_pos) return 0;
     uint64_t available64 = s->history_start + s->history_len - off;
     size_t take = n;
     if (available64 < take) take = (size_t)available64;
@@ -417,15 +510,32 @@ static size_t spill_read(NupStream *s, uint64_t off, void *buf, size_t n) {
 
 int nup_stream_read(void *user, uint64_t off, void *buf, size_t n) {
     NupStream *s = user;
-    if (!s || off + n > s->size) return -1;
+    if (!s) return -1;
     mutexLock(&s->mutex);
+    /* Overflow-safe bound check against the (possibly not yet known) size. */
+    if (off > s->size || n > s->size - off) {
+        app_log("MTP stream: read past end off=%llu len=%zu size=%llu known=%d write=%llu read=%llu spill=%llu",
+                (unsigned long long)off, n, (unsigned long long)s->size, s->size_known,
+                (unsigned long long)s->write_pos, (unsigned long long)s->read_pos,
+                (unsigned long long)s->spill_bytes);
+        mutexUnlock(&s->mutex);
+        return -1;
+    }
     if (s->toc_data && off + n <= s->toc_filled) {
         memcpy(buf, s->toc_data + off, n);
         mutexUnlock(&s->mutex);
         return 0;
     }
-    NupStreamSpan *sp = find_span(s, off, n);
-    if (!sp && off < s->read_pos) {
+    if (off < 0x80 && n <= 0x80 - off && off + n <= s->head_filled) {
+        memcpy(buf, s->head + off, n);
+        mutexUnlock(&s->mutex);
+        return 0;
+    }
+    if (preload_read_locked(s, off, buf, n)) {
+        mutexUnlock(&s->mutex);
+        return 0;
+    }
+    if (off < s->read_pos) {
         size_t prefix = history_read(s, off, buf, n);
         if (prefix == n) {
             mutexUnlock(&s->mutex);
@@ -451,26 +561,7 @@ int nup_stream_read(void *user, uint64_t off, void *buf, size_t n) {
             }
         }
     }
-    if (sp) {
-        if (sp->filled != sp->size)
-            app_log("MTP stream: waiting span off=%llu filled=%llu size=%llu read=%llu write=%llu",
-                    (unsigned long long)sp->off, (unsigned long long)sp->filled, (unsigned long long)sp->size,
-                    (unsigned long long)s->read_pos, (unsigned long long)s->write_pos);
-        while (sp->filled != sp->size && !s->failed) {
-            if (s->ring_used == NUP_STREAM_RING_SIZE && sp->off + sp->filled >= s->write_pos) {
-                fail_locked(s, "The .nup keeps part of its code too far from the rest to install it while it arrives. "
-                               "Copy it to the SD card and convert it there.");
-                break;
-            }
-            condvarWait(&s->cv, &s->mutex);
-        }
-        if (sp->filled == sp->size) {
-            memcpy(buf, sp->data + (off - sp->off), n);
-            mutexUnlock(&s->mutex);
-            return 0;
-        }
-    } else {
-        if (off < s->read_pos) {
+    if (off < s->read_pos) {
             char backward[220];
             snprintf(backward, sizeof(backward), "The NUP converter asked for an uncached backward read (off=%llu, read=%llu, len=%zu); the stream was stopped instead of risking corrupt output.",
                      (unsigned long long)off, (unsigned long long)s->read_pos, n);
@@ -483,7 +574,23 @@ int nup_stream_read(void *user, uint64_t off, void *buf, size_t n) {
                 uint64_t target = off + done;
                 while (s->read_pos < target && !s->failed) {
                     uint64_t skip_to = target < s->write_pos ? target : s->write_pos;
-                    drop_locked(s, skip_to, true);
+                    /* A long forward jump arrives as many small drops (the ring holds at
+                       most 16 MiB), so judge the whole jump, not each drop: otherwise a
+                       jump over 1 GiB of game data was still copied into the spill file. */
+                    /* Judge the jump by the distance it started with. The remaining
+                       distance shrinks as data arrives, so a jump that began larger
+                       than the limit would otherwise start being copied wholesale. */
+                    if (!s->prepared && target - s->read_pos > NUP_STREAM_TRAILER_FAILFAST_OFF) {
+                        app_log("MTP stream: unpreloaded metadata jump (off=%llu, read=%llu, len=%zu); failing fast",
+                                (unsigned long long)target, (unsigned long long)s->read_pos, n);
+                        fail_locked(s, "This .nup has its file table at the end of the file. Stream it with the OunceVault MTP companion app, or copy it to the SD card and install from there.");
+                        break;
+                    }
+                    if (target - s->read_pos > NUP_STREAM_SPILL_SKIP_MAX) s->long_skip = true;
+                    bool wholesale = !s->long_skip;
+                    drop_locked(s, skip_to, wholesale);
+                    if (s->long_skip) s->seen_skip = true;
+                    if (s->read_pos >= target) s->long_skip = false;
                     wake(s);
                     if (s->read_pos < target && !s->eof) condvarWait(&s->cv, &s->mutex);
                     else if (s->read_pos < target) break;
@@ -508,8 +615,11 @@ int nup_stream_read(void *user, uint64_t off, void *buf, size_t n) {
                 return 0;
             }
             if (!s->error[0]) fail_locked(s, "The NUP stream ended before the requested data arrived.");
+            app_log("MTP stream: read failed off=%llu len=%zu size=%llu known=%d write=%llu read=%llu eof=%d spill=%llu err=%s",
+                    (unsigned long long)off, n, (unsigned long long)s->size, s->size_known,
+                    (unsigned long long)s->write_pos, (unsigned long long)s->read_pos, s->eof,
+                    (unsigned long long)s->spill_bytes, s->error[0] ? s->error : "none");
         }
-    }
     mutexUnlock(&s->mutex);
     return -1;
 }
@@ -522,10 +632,22 @@ int nup_stream_write(NupStream *s, uint64_t off, const void *buf, size_t n) {
         mutexUnlock(&s->mutex);
         return -1;
     }
+    if (off < 0x80) {
+        size_t take = n < (size_t)(0x80 - off) ? n : (size_t)(0x80 - off);
+        memcpy(s->head + off, buf, take);
+        if (off + take > s->head_filled) s->head_filled = (size_t)(off + take);
+        check_trailer_failfast_locked(s);
+        if (s->failed) {
+            mutexUnlock(&s->mutex);
+            return -1;
+        }
+    }
     const uint8_t *in = buf;
     size_t left = n;
     while (left && !s->failed) {
         if (s->consumer_done) {
+            sha256_update(&s->sha_ctx, in, left);
+            s->sha_bytes += left;
             s->write_pos += left;
             left = 0;
             break;
@@ -537,6 +659,8 @@ int nup_stream_write(NupStream *s, uint64_t off, const void *buf, size_t n) {
         }
         if (s->failed) break;
         if (s->consumer_done) {
+            sha256_update(&s->sha_ctx, in, left);
+            s->sha_bytes += left;
             s->write_pos += left;
             left = 0;
             break;
@@ -546,6 +670,8 @@ int nup_stream_write(NupStream *s, uint64_t off, const void *buf, size_t n) {
         if (take > tail) take = tail;
         size_t ring_at = (size_t)(s->write_pos % NUP_STREAM_RING_SIZE);
         memcpy(s->ring + ring_at, in, take);
+        sha256_update(&s->sha_ctx, in, take);
+        s->sha_bytes += take;
         s->write_pos += take;
         s->ring_used += take;
         off += take;
@@ -565,6 +691,14 @@ void nup_stream_drain(NupStream *s) {
     mutexUnlock(&s->mutex);
 }
 
+bool nup_stream_failed(NupStream *s) {
+    if (!s) return true;
+    mutexLock(&s->mutex);
+    bool f = s->failed;
+    mutexUnlock(&s->mutex);
+    return f;
+}
+
 uint64_t nup_stream_size(NupStream *s) {
     if (!s) return 0;
     mutexLock(&s->mutex);
@@ -576,3 +710,33 @@ uint64_t nup_stream_size(NupStream *s) {
 bool nup_stream_is_ready(const NupStream *s) { return s && s->eof && !s->failed && s->write_pos == s->size; }
 uint64_t nup_stream_received(const NupStream *s) { return s ? s->write_pos : 0; }
 const char *nup_stream_error(const NupStream *s) { return s && s->error[0] ? s->error : NULL; }
+
+void nup_stream_get_sha256(NupStream *s, uint8_t out_hash[32], uint64_t *out_bytes) {
+    if (!s) {
+        if (out_hash) memset(out_hash, 0, 32);
+        if (out_bytes) *out_bytes = 0;
+        return;
+    }
+    mutexLock(&s->mutex);
+    Sha256Ctx snap = s->sha_ctx;
+    uint64_t bytes = s->sha_bytes;
+    mutexUnlock(&s->mutex);
+    if (out_hash) sha256_final(&snap, out_hash);
+    if (out_bytes) *out_bytes = bytes;
+}
+
+void nup_stream_set_paused(NupStream *s, bool paused) {
+    if (!s) return;
+    mutexLock(&s->mutex);
+    s->paused = paused;
+    wake(s);
+    mutexUnlock(&s->mutex);
+}
+
+bool nup_stream_is_paused(NupStream *s) {
+    if (!s) return false;
+    mutexLock(&s->mutex);
+    bool p = s->paused;
+    mutexUnlock(&s->mutex);
+    return p;
+}

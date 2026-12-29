@@ -14,6 +14,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <haze.hpp>
+#include <vector>
+#include <strings.h>
 
 namespace haze {
 
@@ -130,6 +132,87 @@ namespace haze {
 
         /* Set the output ID. */
         *out_object_id = object->GetObjectId();
+
+        R_SUCCEED();
+    }
+
+    Result PtpObjectDatabase::RetargetObject(PtpObject *object, const char *new_full_name, u32 new_parent_id, PtpObject **out_object) {
+        const size_t old_len = std::strlen(object->GetName());
+        const size_t new_len = std::strlen(new_full_name);
+        const u32 object_id  = object->GetObjectId();
+        const bool registered = object->GetIsRegistered();
+
+        if (new_len <= old_len) {
+            /* The new path fits into the existing allocation: rewrite in place. */
+            if (registered) {
+                this->UnregisterObject(object);
+            }
+            std::memcpy(object->m_name, new_full_name, new_len + 1);
+            object->m_parent_id = new_parent_id;
+            if (registered) {
+                this->RegisterObject(object, object_id);
+            }
+            if (out_object != nullptr) {
+                *out_object = object;
+            }
+            R_SUCCEED();
+        }
+
+        /* The new path is longer: allocate a fresh object and carry the id over. */
+        const size_t alloc_len = sizeof(PtpObject) + new_len + 1;
+        PtpObject * const fresh = m_object_heap->Allocate<PtpObject>(alloc_len);
+        R_UNLESS(fresh != nullptr, haze::ResultOutOfMemory());
+
+        std::memcpy(fresh->m_name, new_full_name, new_len + 1);
+        fresh->m_parent_id  = new_parent_id;
+        fresh->m_storage_id = object->m_storage_id;
+        fresh->m_object_id  = 0;
+
+        if (registered) {
+            this->UnregisterObject(object);
+        }
+        this->DeleteObject(object);
+
+        if (registered) {
+            this->RegisterObject(fresh, object_id);
+        }
+        if (out_object != nullptr) {
+            *out_object = fresh;
+        }
+        R_SUCCEED();
+    }
+
+    Result PtpObjectDatabase::RetargetDescendants(const char *old_prefix, const char *new_prefix) {
+        const size_t old_len = std::strlen(old_prefix);
+        const size_t new_len = std::strlen(new_prefix);
+
+        /* Collect first: retargeting mutates the trees we would otherwise iterate. */
+        std::vector<u32> ids;
+        for (auto it = m_object_id_tree.begin(); it != m_object_id_tree.end(); ++it) {
+            const char *name = it->GetName();
+            if (std::strlen(name) > old_len && name[old_len] == '/' && strncasecmp(name, old_prefix, old_len) == 0) {
+                ids.push_back(it->GetObjectId());
+            }
+        }
+
+        for (const u32 id : ids) {
+            PtpObject *obj = this->GetObjectById(id);
+            if (obj == nullptr) {
+                continue;
+            }
+            const char *suffix = obj->GetName() + old_len; /* starts with '/' */
+            const size_t suffix_len = std::strlen(suffix);
+            std::vector<char> buf(new_len + suffix_len + 1);
+            std::memcpy(buf.data(), new_prefix, new_len);
+            std::memcpy(buf.data() + new_len, suffix, suffix_len + 1);
+
+            /* If a stale cached object already occupies the new path, drop it. */
+            if (PtpObject *clash = this->GetObjectByName(buf.data()); clash != nullptr && clash != obj) {
+                this->DeleteObject(clash);
+            }
+
+            R_TRY(this->RetargetObject(obj, buf.data(), obj->GetParentId(), nullptr));
+        }
 
         R_SUCCEED();
     }

@@ -135,6 +135,14 @@ namespace haze {
             bool MultiThreadTransfer(s64 size, bool read) {
                 return m_filesystem->MultiThreadTransfer(size, read);
             }
+
+            void SetIncomingObjectSize(const char *path, s64 size) {
+                m_filesystem->SetIncomingObjectSize(FixPath(path), size);
+            }
+
+            Result GetFileSha256(const char *path, u64 max_len, u8 out_hash[32], u64 *out_hashed_size) {
+                R_RETURN(this->ForwardResult(m_filesystem->GetFileSha256(FixPath(path), max_len, out_hash, out_hashed_size)));
+            }
     };
 
 }

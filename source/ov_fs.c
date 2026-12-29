@@ -1,5 +1,6 @@
 #include "ov_fs.h"
 #include "ov_safety.h"
+#include "ov_protect.h"
 #include <switch.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -67,6 +68,7 @@ void ov_fs_init(AppState *st) {
 
     snprintf(st->cur_path[TAB_USER], OV_MAX_PATH, "user:/");
     snprintf(st->cur_path[TAB_SD],   OV_MAX_PATH, "sdmc:/");
+    snprintf(st->cur_path[TAB_USER_ROOT], OV_MAX_PATH, "user:/");
 
     if (g_user_mounted) {
         ov_fs_ensure_safe_zone();
@@ -145,7 +147,7 @@ void ov_fs_list_dir(AppState *st) {
     st->scroll_offset = 0;
 
     const char *cur = st->cur_path[st->active_tab];
-    if (st->active_tab == TAB_USER && !st->user_info.mounted) return;
+    if ((st->active_tab == TAB_USER || st->active_tab == TAB_USER_ROOT) && !st->user_info.mounted) return;
     if (st->active_tab == TAB_SD && !st->sd_info.mounted) return;
 
     DIR *d = opendir(cur);
@@ -174,6 +176,9 @@ void ov_fs_list_dir(AppState *st) {
         if (st->active_tab == TAB_USER) {
             fe->is_safe_zone_root = (strcmp(cur, "user:/") == 0 && strcmp(fe->name, "project_spider") == 0 && fe->is_dir);
             fe->is_protected = ov_is_protected_user_entry(cur, fe->name);
+        } else if (st->active_tab == TAB_USER_ROOT) {
+            fe->is_safe_zone_root = (strcmp(cur, "user:/") == 0 && strcmp(fe->name, "project_spider") == 0 && fe->is_dir);
+            fe->is_protected = false; // unlocked root USER NAND for this session
         }
         st->entry_count++;
     }
@@ -184,19 +189,27 @@ void ov_fs_list_dir(AppState *st) {
     }
 }
 
-bool ov_fs_delete_safe(const char *full_path) {
-    // Hard safety gate: NEVER delete outside user:/project_spider/* on user:, or sdmc:/ root
-    if (!ov_can_delete_path(full_path)) return false;
-
+static bool delete_path_unchecked_gate(const char *full_path) {
     struct stat sb;
     if (stat(full_path, &sb) != 0) return false;
-
     if (S_ISDIR(sb.st_mode)) {
         Result rc = fsdevDeleteDirectoryRecursively(full_path);
         return R_SUCCEEDED(rc);
-    } else {
-        return (unlink(full_path) == 0);
     }
+    return unlink(full_path) == 0;
+}
+
+bool ov_fs_delete_safe(const char *full_path) {
+    // Hard safety gate: NEVER delete outside user:/project_spider/* on user:, or sdmc:/ root
+    if (ov_path_is_delete_protected(full_path, NULL, 0)) return false;
+    if (!ov_can_delete_path(full_path)) return false;
+    return delete_path_unchecked_gate(full_path);
+}
+
+bool ov_fs_delete_user_root(const char *full_path) {
+    if (ov_path_is_delete_protected(full_path, NULL, 0)) return false;
+    if (!ov_is_root_user_nand_child(full_path)) return false;
+    return delete_path_unchecked_gate(full_path);
 }
 
 static void count_tree(const char *path, uint64_t *total_bytes, uint32_t *total_files) {
@@ -226,6 +239,10 @@ static bool copy_single_file(AppState *st, const char *src, const char *dst, uin
     FILE *fin = fopen(src, "rb");
     if (!fin) return false;
 
+    if (ov_path_is_delete_protected(dst, NULL, 0)) {
+        fclose(fin);
+        return false;
+    }
     FILE *fout = fopen(dst, "wb");
     if (!fout) {
         fclose(fin);

@@ -101,6 +101,13 @@ namespace haze {
             void DeleteObject(PtpObject *obj);
 
             Result CreateAndRegisterObjectId(const char *parent_name, const char *name, u32 parent_id, u32 storage_id, u32 *out_object_id);
+
+            /* Move/rename support: give a registered object a new full path (and parent),
+               keeping its object id so handles held by the host stay valid. */
+            Result RetargetObject(PtpObject *object, const char *new_full_name, u32 new_parent_id, PtpObject **out_object);
+            /* Rewrite the cached full paths of every registered object below old_prefix
+               (i.e. "<old_prefix>/...") so they live below new_prefix instead. */
+            Result RetargetDescendants(const char *old_prefix, const char *new_prefix);
         public:
             PtpObject *GetObjectById(u32 object_id);
             PtpObject *GetObjectByName(const char *name);

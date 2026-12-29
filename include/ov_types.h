@@ -13,8 +13,9 @@
 #define OV_SAFE_ZONE_PREFIX "user:/project_spider/"
 
 typedef enum {
-    TAB_USER = 0,
-    TAB_SD   = 1,
+    TAB_USER = 0,       // Project Spider: user:/project_spider/
+    TAB_SD   = 1,       // SD Card: sdmc:/
+    TAB_USER_ROOT = 2,  // Root USER NAND: user:/ (opt-in, warning once per session)
 } StorageTab;
 
 typedef enum {
@@ -61,6 +62,7 @@ typedef struct {
     bool     has_error;
     bool     user_exposed;
     bool     sd_exposed;
+    bool     root_user_exposed; // 5: Root USER NAND, only after opt-in
     char     status_text[160];
     char     active_storage[64];
     char     op_label[32];      // "WRITING", "READING", "IDLE"
@@ -83,7 +85,7 @@ typedef struct {
     StorageInfo user_info;
     StorageInfo sd_info;
 
-    char        cur_path[2][OV_MAX_PATH]; // [0]=user:, [1]=sdmc:
+    char        cur_path[3][OV_MAX_PATH]; // [0]=project_spider, [1]=sdmc:, [2]=root user:/
     FileEntry   entries[OV_MAX_ENTRIES];
     int         entry_count;
     int         selected;

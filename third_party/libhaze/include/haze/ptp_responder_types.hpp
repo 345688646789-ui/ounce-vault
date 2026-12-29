@@ -49,12 +49,17 @@ namespace haze {
         PtpOperationCode_SendObjectInfo,
         PtpOperationCode_SendObject,
         PtpOperationCode_DeleteObject,
+        PtpOperationCode_MoveObject,
         PtpOperationCode_MtpGetObjectPropsSupported,
         PtpOperationCode_MtpGetObjectPropDesc,
         PtpOperationCode_MtpGetObjectPropValue,
         PtpOperationCode_MtpSetObjectPropValue,
         PtpOperationCode_MtpGetObjPropList,
         PtpOperationCode_MtpSendObjectPropList,
+        PtpOperationCode_AndroidGetPartialObject64,
+        PtpOperationCode_AndroidSendPartialObject,
+        PtpOperationCode_AndroidTruncateObject,
+        PtpOperationCode_OvGetObjectSha256,
     };
 
     constexpr const PtpEventCode SupportedEventCodes[]                = { /* ... */ };

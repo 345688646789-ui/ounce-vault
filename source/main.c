@@ -2,11 +2,13 @@
 #include "ov_gfx.h"
 #include "ov_mtp.h"
 #include "ov_safety.h"
+#include "ov_protect.h"
 #include "ov_ui.h"
 #include "ov_v2.h"
 #include "ov_icons.h"
 #include "ov_modinst.h"
 #include "ov_touch.h"
+#include "ov_audio.h"
 #include <switch.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -34,6 +36,11 @@ static bool theme_hotkey(u64 kdown) {
     ov_theme_set((ov_theme_get() + 1) % ov_theme_count());
     ov_theme_save();
     return true;
+}
+
+/* R3 (right stick click) is unused on every tab, so it toggles menu music. */
+static void music_hotkey(u64 kdown) {
+    if (kdown & HidNpadButton_StickR) ov_audio_toggle_mute();
 }
 
 
@@ -262,6 +269,7 @@ static bool mod_progress_cb(void *ctx, uint64_t done, uint64_t total, int files_
     }
     u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
     theme_hotkey(pk);
+    music_hotkey(pk);
     if (pk & HidNpadButton_B) { v->prog_cancel = true; return false; }
     return appletMainLoop();
 }
@@ -309,6 +317,7 @@ static void switch_tab(V2State *v, int dir) {
         show_toast(v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
         return;
     }
+    if (old == V2_TAB_FILES) v->files_move_active = false; // leaving Files drops a pending move
     v->tab = (V2Tab)(((int)v->tab + dir + V2_TAB_COUNT) % V2_TAB_COUNT);
     if (old == V2_TAB_USB && v->tab != V2_TAB_USB) usb_stop(v);
     if (v->tab == V2_TAB_USB) usb_start(v);
@@ -346,6 +355,7 @@ static void fwd_pump(void *ctx, int pct, const char *stage) {
     if (stage) snprintf(v->prog_stage, sizeof(v->prog_stage), "%.159s", stage);
     render_frame();
     theme_hotkey(padGetButtonsDown(g_pad));
+    music_hotkey(padGetButtonsDown(g_pad));
 }
 
 static void prepare_fwd_confirm(V2State *v, const OvFwdApp *app) {
@@ -435,6 +445,7 @@ static bool copy_pump(void *ctx, uint64_t done, uint64_t total) {
     render_frame();
     u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
     theme_hotkey(pk);
+    music_hotkey(pk);
     if (pk & HidNpadButton_B) { v->prog_cancel = true; return false; }
     return appletMainLoop();
 }
@@ -452,6 +463,7 @@ static bool files_copy_pump(void *ctx) {
     render_frame();
     u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
     theme_hotkey(pk);
+    music_hotkey(pk);
     if (pk & HidNpadButton_B) return false;
     return appletMainLoop();
 }
@@ -476,6 +488,7 @@ static bool nup_progress_pump(void *ctx, float frac, const char *stage) {
         render_frame();
         u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
         theme_hotkey(pk);
+    music_hotkey(pk);
         if (pk & HidNpadButton_B) {
             v->prog_cancel = true;
             return false;
@@ -494,7 +507,7 @@ static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it) {
     v->pending_is_queue = false;
     v->pending_queue_count = 0;
     v->pending_auto_delete = false;
-    snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "%.511s", it->path);
+    ov_nup_display_path(it->path, v->pending_nup_path, sizeof(v->pending_nup_path));
     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "%.127s", it->name);
     v->pending_nup_tid = it->title_id;
     v->pending_nup_size = it->size;
@@ -502,7 +515,7 @@ static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it) {
     v->pending_nup_fmt = it->format;
     v->pending_nup_addons = it->addons;
     v->pending_nup_keys_missing = it->keys_missing;
-    ov_nup_preflight(&v->nup, it->path, &v->pending_pf);
+    ov_nup_preflight_target(&v->nup, it->path, v->install_to_sd, &v->pending_pf);
     v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
 }
 
@@ -514,10 +527,14 @@ static void prepare_nup_queue_confirm(V2State *v) {
     v->pending_queue_size = 0;
     memset(&v->pending_pf, 0, sizeof(v->pending_pf));
     v->pending_pf.headroom_bytes = OV_SPACE_HEADROOM;
-    v->pending_pf.free_bytes = v->nup.nand_home_free;
+    uint64_t q_free = 0;
+    bool q_ready = ov_nup_home_free_for(v->install_to_sd, &q_free);
+    if (!v->install_to_sd && !q_ready) { q_ready = v->nup.nand_home_ready; q_free = v->nup.nand_home_free; }
+    v->pending_pf.free_bytes = q_free;
     v->pending_pf.journal_pending = v->nup.journal_pending;
     v->pending_pf.ready = true;
-    snprintf(v->pending_pf.storage_label, sizeof(v->pending_pf.storage_label), "System Memory (NAND)");
+    snprintf(v->pending_pf.storage_label, sizeof(v->pending_pf.storage_label), "%s",
+             v->install_to_sd ? "SD Card (HOME)" : "System Memory (NAND)");
 
     for (int i = 0; i < v->nup.count; i++) {
         const OvNupItem *it = &v->nup.items[i];
@@ -527,7 +544,7 @@ static void prepare_nup_queue_confirm(V2State *v) {
         v->pending_queue_need += it->est_nand_bytes ? it->est_nand_bytes : it->size;
     }
     v->pending_pf.required_bytes = v->pending_queue_need;
-    v->pending_pf.space_ok = (v->nup.nand_home_ready && v->nup.nand_home_free >= v->pending_queue_need + OV_SPACE_HEADROOM);
+    v->pending_pf.space_ok = (q_ready && q_free >= v->pending_queue_need + OV_SPACE_HEADROOM);
     if (v->pending_pf.journal_pending) {
         v->pending_pf.hard_blocked = true;
         snprintf(v->pending_pf.hard_reason, sizeof(v->pending_pf.hard_reason),
@@ -535,18 +552,24 @@ static void prepare_nup_queue_confirm(V2State *v) {
     } else if (!v->nup.nand_home_ready) {
         v->pending_pf.hard_blocked = true;
         snprintf(v->pending_pf.hard_reason, sizeof(v->pending_pf.hard_reason),
-                 "System Memory (NAND) HOME storage is not ready.");
+                 "%s HOME storage is not ready.", v->install_to_sd ? "SD Card" : "System Memory (NAND)");
+    } else if (!v->pending_pf.space_ok) {
+        v->pending_pf.hard_blocked = true;
+        snprintf(v->pending_pf.hard_reason, sizeof(v->pending_pf.hard_reason),
+                 "Not enough space on %s for the queued games (incl. 128 MB headroom).",
+                 v->install_to_sd ? "SD Card (HOME)" : "System Memory (NAND)");
     }
     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "Batch Install Queue (%d item%s)",
              v->pending_queue_count, v->pending_queue_count == 1 ? "" : "s");
-    snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "Sequential install from user:/project_spider/");
+    snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "Sequential install from NAND user:/project_spider/ + SD card");
     v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
 }
 
 static void do_nup_install(V2State *v) {
     const char *fmt = ov_nup_format_label(v->pending_nup_fmt);
     bool is_nup = (v->pending_nup_fmt == OV_DUMP_NUP);
-    snprintf(v->prog_title, sizeof(v->prog_title), "Installing %s to HOME (System Memory)", fmt);
+    snprintf(v->prog_title, sizeof(v->prog_title), "Installing %s to HOME (%s)", fmt,
+             v->install_to_sd ? "SD Card" : "System Memory");
     snprintf(v->prog_file, sizeof(v->prog_file), "%.255s", v->pending_nup_name);
     snprintf(v->prog_stage, sizeof(v->prog_stage), "%s",
              is_nup ? "Preparing direct NAND -> HOME stream..." : "Converting container & installing to HOME...");
@@ -562,7 +585,7 @@ static void do_nup_install(V2State *v) {
 
     bool need_restart = false;
     char msg[400] = "";
-    bool ok = ov_nup_install_path_to_home(&v->nup, v->pending_nup_path, nup_progress_pump, NULL,
+    bool ok = ov_nup_install_path_to_home_target(&v->nup, v->pending_nup_path, v->install_to_sd, nup_progress_pump, NULL,
                                           &need_restart, msg, sizeof(msg));
     v->modal = V2_MODAL_NONE;
     ov_fs_refresh_space(&v->fs);
@@ -633,7 +656,7 @@ static void do_nup_queue_install(V2State *v) {
 
         bool nr = false;
         char msg[400] = "";
-        bool ok = ov_nup_install_path_to_home(&v->nup, jobs[i].path, nup_progress_pump, NULL,
+        bool ok = ov_nup_install_path_to_home_target(&v->nup, jobs[i].path, v->install_to_sd, nup_progress_pump, NULL,
                                               &nr, msg, sizeof(msg));
         if (nr) any_restart = true;
         if (ok) {
@@ -706,15 +729,181 @@ static void do_launch(V2State *v) {
 static bool at_files_root(const AppState *st) {
     const char *cur = st->cur_path[st->active_tab];
     if (st->active_tab == TAB_USER) return strcmp(cur, OV_SAFE_ZONE_ROOT) == 0 || strcmp(cur, "user:/") == 0;
-    return strcmp(cur, "sdmc:/switch") == 0 || strcmp(cur, "sdmc:/") == 0;
+    if (st->active_tab == TAB_USER_ROOT) return strcmp(cur, "user:/") == 0;
+    return strcmp(cur, "sdmc:/") == 0;
+}
+
+static void files_select_storage(V2State *v, StorageTab want) {
+    AppState *st = &v->fs;
+    if (want == TAB_USER_ROOT) {
+        if (!st->user_info.mounted) {
+            show_toast(v, "USER NAND is not mounted", ov_rgb(0xD9, 0x6B, 0x6B));
+            return;
+        }
+        if (st->active_tab == TAB_USER_ROOT) {
+            // Already on Root USER NAND: jump straight to user:/.
+            if (strcmp(st->cur_path[TAB_USER_ROOT], "user:/") != 0) {
+                snprintf(st->cur_path[TAB_USER_ROOT], OV_MAX_PATH, "user:/");
+                refresh_all(v);
+                show_toast(v, "Root: user:/", ov_rgb(0xD9, 0xB4, 0x5A));
+            }
+            return;
+        }
+        if (!v->files_root_user_confirmed) {
+            v->files_root_return_tab = (int)st->active_tab;
+            v->modal = V2_MODAL_CONFIRM_USER_ROOT;
+            return;
+        }
+        st->active_tab = TAB_USER_ROOT;
+        if (st->cur_path[TAB_USER_ROOT][0] == '\0')
+            snprintf(st->cur_path[TAB_USER_ROOT], OV_MAX_PATH, "user:/");
+        refresh_all(v);
+        return;
+    }
+    if (st->active_tab != want) {
+        st->active_tab = want;
+        refresh_all(v);
+        return;
+    }
+    // Already on this storage: jump straight to its root.
+    const char *root = ov_files_root_for_tab(want);
+    if (strcmp(st->cur_path[want], root) != 0) {
+        snprintf(st->cur_path[want], OV_MAX_PATH, "%s", root);
+        refresh_all(v);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Root: %s", root);
+        show_toast(v, msg, ov_rgb(0x7A, 0xC2, 0x83));
+    }
+}
+
+
+// ---------------- Files tab: move (D-pad Right picks up, Right again = Move Here, Left = cancel) ----------------
+static bool files_move_pump(void *ctx, const OvMoveProgress *pr) {
+    (void)ctx;
+    V2State *v = g_v;
+    padUpdate(g_pad);
+    snprintf(v->prog_title, sizeof(v->prog_title), "Moving to the other storage");
+    snprintf(v->prog_file, sizeof(v->prog_file), "%s", pr->current_file);
+    v->prog_done = pr->bytes_done;
+    v->prog_total = pr->bytes_total ? pr->bytes_total : 1;
+    v->prog_speed = pr->speed_mbps;
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "Files %u / %u  •  source is deleted only after a verified copy",
+             pr->files_done, pr->files_total);
+    render_frame();
+    u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
+    theme_hotkey(pk);
+    music_hotkey(pk);
+    if (pk & HidNpadButton_B) return false;
+    return appletMainLoop();
+}
+
+static void files_move_cancel(V2State *v) {
+    if (!v->files_move_active) return;
+    v->files_move_active = false;
+    show_toast(v, "Move cancelled", ov_rgb(0xD9, 0xB4, 0x5A));
+}
+
+static void files_move_pick(V2State *v) {
+    AppState *st = &v->fs;
+    if (st->entry_count <= 0 || st->selected >= st->entry_count) return;
+    const FileEntry *e = &st->entries[st->selected];
+    char full[OV_MAX_PATH];
+    ov_join_path(st->cur_path[st->active_tab], e->name, full, sizeof(full));
+    char reason[192];
+    if (ov_path_is_delete_protected(full, reason, sizeof(reason))) {
+        show_toast(v, reason, ov_rgb(0xD9, 0xB4, 0x5A));
+        return;
+    }
+    if (ov_path_has_traversal(full)) return;
+
+    bool allowed;
+    if (strncmp(full, "sdmc:/", 6) == 0) {
+        allowed = strlen(full) > 6;
+    } else if (strcasecmp(full, OV_SAFE_ZONE_ROOT) == 0) {
+        allowed = false;
+    } else if (ov_is_user_safe_zone_child(full)) {
+        allowed = true;
+    } else {
+        allowed = v->files_root_user_confirmed && ov_is_root_user_nand_child(full) &&
+                  strcasecmp(full, "user:/Contents") != 0 && strcasecmp(full, "user:/save") != 0;
+    }
+    if (!allowed) {
+        show_toast(v, "READ-ONLY: this item cannot be moved", ov_rgb(0xD9, 0xB4, 0x5A));
+        return;
+    }
+    v->files_move_active = true;
+    v->files_move_is_dir = e->is_dir;
+    snprintf(v->files_move_src, sizeof(v->files_move_src), "%s", full);
+    snprintf(v->files_move_name, sizeof(v->files_move_name), "%s", e->name);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "Moving: %.80s — open target folder, Right = Move Here, Left = Cancel", e->name);
+    show_toast(v, msg, ov_rgb(0x6F, 0xA8, 0x9B));
+}
+
+static void files_move_here(V2State *v) {
+    AppState *st = &v->fs;
+    if (!v->files_move_active) return;
+    const char *dest_dir = st->cur_path[st->active_tab];
+    char dst[OV_MAX_PATH] = "";
+    char reason[192];
+    if (ov_path_is_delete_protected(v->files_move_src, reason, sizeof(reason))) {
+        show_toast(v, reason, ov_rgb(0xD9, 0xB4, 0x5A));
+        v->files_move_active = false;
+        return;
+    }
+    bool cross = ov_move_device(v->files_move_src) != ov_move_device(dest_dir);
+
+    OvMoveResult pre = ov_move_check(v->files_move_src, dest_dir, v->files_root_user_confirmed, dst, sizeof(dst));
+    OvMoveResult res = pre;
+    if (pre == OV_MOVE_OK) {
+        if (cross) {
+            v->prog_cancel = false;
+            v->prog_cancellable = true;
+            v->modal = V2_MODAL_PROGRESS;
+        }
+        res = ov_move_execute(v->files_move_src, dest_dir, v->files_root_user_confirmed,
+                              cross ? files_move_pump : NULL, NULL, dst, sizeof(dst));
+        if (cross) v->modal = V2_MODAL_NONE;
+    }
+
+    char msg[220];
+    uint32_t col;
+    if (res == OV_MOVE_OK) {
+        snprintf(msg, sizeof(msg), "Moved '%.70s' -> %.120s", v->files_move_name, dest_dir);
+        col = ov_rgb(0x7A, 0xC2, 0x83);
+        v->files_move_active = false;
+    } else if (res == OV_MOVE_COPIED_SRC_KEPT) {
+        snprintf(msg, sizeof(msg), "%s", ov_move_result_text(res));
+        col = ov_rgb(0xD9, 0xB4, 0x5A);
+        v->files_move_active = false;
+    } else if (res == OV_MOVE_SAME_PARENT) {
+        snprintf(msg, sizeof(msg), "'%.70s' is already in this folder", v->files_move_name);
+        col = ov_rgb(0xD9, 0xB4, 0x5A);
+    } else {
+        snprintf(msg, sizeof(msg), "%s", ov_move_result_text(res));
+        col = ov_rgb(0xD9, 0x6B, 0x6B);
+    }
+    show_toast(v, msg, col);
+    refresh_all(v);
 }
 
 static void files_action(V2State *v, u64 kdown) {
     AppState *st = &v->fs;
+    if (v->files_move_active && (kdown & HidNpadButton_Left)) {
+        files_move_cancel(v);
+        kdown &= ~(u64)HidNpadButton_Left;
+    }
+    if (kdown & HidNpadButton_Right) {
+        if (v->files_move_active) files_move_here(v);
+        else files_move_pick(v);
+        return;
+    }
     if (kdown & HidNpadButton_ZL) {
-        if (st->active_tab != TAB_USER) { st->active_tab = TAB_USER; refresh_all(v); }
+        files_select_storage(v, TAB_USER);
     } else if (kdown & HidNpadButton_ZR) {
-        if (st->active_tab != TAB_SD) { st->active_tab = TAB_SD; refresh_all(v); }
+        files_select_storage(v, TAB_SD);
+    } else if (kdown & HidNpadButton_StickL) {
+        files_select_storage(v, TAB_USER_ROOT);
     }
 
     if (kdown & HidNpadButton_A) {
@@ -734,7 +923,13 @@ static void files_action(V2State *v, u64 kdown) {
                 info_add(v, "%s", full);
                 info_add(v, "Size: %s (%llu bytes)", sz, (unsigned long long)e->size);
                 size_t l = strlen(e->name);
-                if (st->active_tab == TAB_USER && ov_nup_is_dump_name(e->name) && ov_can_delete_path(full)) {
+                bool files_dump = ov_nup_is_dump_name(e->name) && !ov_nup_is_appledouble(e->name) && e->name[0] != '.';
+                bool files_dump_ok = files_dump && ((st->active_tab == TAB_USER && ov_can_delete_path(full)) ||
+                                                   (st->active_tab == TAB_SD && strncmp(full, "sdmc:/", 6) == 0) ||
+                                                   (st->active_tab == TAB_USER_ROOT && ov_is_root_user_nand_child(full)));
+                if (files_dump_ok) {
+                    v->pending_is_queue = false;
+                    v->pending_auto_delete = false;
                     OvDumpFormat fmt = ov_nup_format_from_name(e->name);
                     snprintf(v->pending_nup_path, sizeof(v->pending_nup_path), "%.511s", full);
                     snprintf(v->pending_nup_name, sizeof(v->pending_nup_name), "%.127s", e->name);
@@ -744,7 +939,7 @@ static void files_action(V2State *v, u64 kdown) {
                     v->pending_nup_fmt = fmt;
                     v->pending_nup_addons = 0;
                     v->pending_nup_keys_missing = (fmt != OV_DUMP_NUP && !v->nup.keys_present);
-                    ov_nup_preflight(&v->nup, full, &v->pending_pf);
+                    ov_nup_preflight_target(&v->nup, full, v->install_to_sd, &v->pending_pf);
                     v->modal = V2_MODAL_CONFIRM_NUP_INSTALL;
                     return;
                 }
@@ -767,6 +962,7 @@ static void files_action(V2State *v, u64 kdown) {
                     }
                 }
                 if (st->active_tab == TAB_USER && e->is_protected) info_add(v, "Read-only NAND entry (outside project_spider)");
+                if (st->active_tab == TAB_USER_ROOT) info_add(v, "Root USER NAND (user:/) — unlocked for this session");
                 v->modal = V2_MODAL_INFO;
             }
         }
@@ -780,6 +976,11 @@ static void files_action(V2State *v, u64 kdown) {
                 files_list(v);
             }
         }
+    }
+
+    if (v->files_move_active && (kdown & (HidNpadButton_X | HidNpadButton_Y))) {
+        show_toast(v, "Move in progress: Right = Move Here, Left = Cancel", ov_rgb(0xD9, 0xB4, 0x5A));
+        return;
     }
 
     if (kdown & HidNpadButton_X) {
@@ -813,7 +1014,11 @@ static void files_action(V2State *v, u64 kdown) {
             const FileEntry *e = &st->entries[st->selected];
             char full[OV_MAX_PATH];
             ov_join_path(st->cur_path[st->active_tab], e->name, full, sizeof(full));
-            if (!ov_can_delete_path(full)) {
+            bool can_del = (st->active_tab == TAB_USER_ROOT) ? ov_is_root_user_nand_child(full) : ov_can_delete_path(full);
+            char reason[192];
+            if (ov_path_is_delete_protected(full, reason, sizeof(reason))) {
+                show_toast(v, reason, ov_rgb(0xD9, 0xB4, 0x5A));
+            } else if (!can_del) {
                 show_toast(v, "READ-ONLY: Protected NAND path cannot be deleted!", ov_rgb(0xD9, 0xB4, 0x5A));
             } else {
                 snprintf(st->confirm_target_path, OV_MAX_PATH, "%s", full);
@@ -869,6 +1074,8 @@ static u64 touch_keys_to_pad(uint32_t keys) {
     if (keys & OV_KEY_ZR) k |= HidNpadButton_ZR;
     if (keys & OV_KEY_PLUS) k |= HidNpadButton_Plus;
     if (keys & OV_KEY_MINUS) k |= HidNpadButton_Minus;
+    if (keys & OV_KEY_LEFT) k |= HidNpadButton_Left;
+    if (keys & OV_KEY_RIGHT) k |= HidNpadButton_Right;
     return k;
 }
 
@@ -961,8 +1168,8 @@ static void touch_set_subtab(V2State *v, int group, int idx) {
         break;
     case OV_SUB_FILES:
         if (v->tab == V2_TAB_FILES && v->modal == V2_MODAL_NONE) {
-            int want = idx == 0 ? TAB_USER : TAB_SD;
-            if ((int)v->fs.active_tab != want) { v->fs.active_tab = want; refresh_all(v); }
+            StorageTab want = idx == 0 ? TAB_USER : (idx == 1 ? TAB_SD : TAB_USER_ROOT);
+            if (idx >= 0 && idx <= 2) files_select_storage(v, want);
         }
         break;
     case OV_SUB_SAVES:
@@ -1006,11 +1213,13 @@ static void touch_apply(V2State *v, u64 *kdown, u64 *kheld) {
         touch_set_subtab(v, o.tap_arg, o.tap_index);
     } else if (o.tap_kind == OV_HIT_ROW) {
         touch_select_row(v, o.tap_arg, o.tap_index, kdown, kheld);
+    } else if (o.tap_kind == OV_HIT_TARGET) {
+        *kdown |= HidNpadButton_StickL;
     }
 }
 
 int main(int argc, char *argv[]) {
-    (void)argc; (void)argv;
+    ov_protect_capture_running_nro(argc, argv);
 
     NWindow *win = nwindowGetDefault();
     Framebuffer fb;
@@ -1020,6 +1229,7 @@ int main(int argc, char *argv[]) {
     if (R_FAILED(rc)) { framebufferClose(&fb); return 0; }
     if (!ov_gfx_init()) { framebufferClose(&fb); return 0; }
     ov_theme_load();
+    ov_audio_start();
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -1032,15 +1242,17 @@ int main(int argc, char *argv[]) {
 
     v.fs.active_tab = TAB_USER;
     ov_fs_init(&v.fs);
+    ov_protect_discover_fallback(v.fs.user_info.mounted);
     if (v.fs.user_info.mounted) mkdir("user:/project_spider/mods", 0777);
     mkdir("sdmc:/switch/ouncevault/mods", 0777);
-    // Files tab roots: user:/project_spider and sdmc:/switch
+    // Files tab roots: user:/project_spider, sdmc:/ and user:/
     if (v.fs.user_info.mounted) snprintf(v.fs.cur_path[TAB_USER], OV_MAX_PATH, "%s", OV_SAFE_ZONE_ROOT);
-    {
-        struct stat sb;
-        if (stat("sdmc:/switch", &sb) == 0 && S_ISDIR(sb.st_mode))
-            snprintf(v.fs.cur_path[TAB_SD], OV_MAX_PATH, "sdmc:/switch");
-    }
+    snprintf(v.fs.cur_path[TAB_USER_ROOT], OV_MAX_PATH, "user:/");
+    v.files_root_user_confirmed = false;
+    v.usb_root_user_on = false;
+    ov_mtp_set_root_user_enabled(false);
+    // Files tab SD Card starts at the real SD root sdmc:/ (B can always go up to it).
+    snprintf(v.fs.cur_path[TAB_SD], OV_MAX_PATH, "sdmc:/");
     files_list(&v);
     ov_ss_set_pad(&pad);
     ov_icons_init();
@@ -1062,6 +1274,7 @@ int main(int argc, char *argv[]) {
         touch_apply(&v, &kdown, &kheld);
 
         theme_hotkey(kdown);
+        music_hotkey(kdown);
 
         if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
 
@@ -1083,10 +1296,53 @@ int main(int argc, char *argv[]) {
             render_frame();
             continue;
         }
+        if (v.modal == V2_MODAL_CONFIRM_USER_ROOT) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_A) {
+                v.files_root_user_confirmed = true;
+                v.modal = V2_MODAL_NONE;
+                v.fs.active_tab = TAB_USER_ROOT;
+                snprintf(v.fs.cur_path[TAB_USER_ROOT], OV_MAX_PATH, "user:/");
+                refresh_all(&v);
+            }
+            render_frame();
+            continue;
+        }
+        if (v.modal == V2_MODAL_CONFIRM_USER_ROOT_USB) {
+            if (kdown & HidNpadButton_B) {
+                v.modal = V2_MODAL_NONE;
+            } else if (kdown & HidNpadButton_A) {
+                v.modal = V2_MODAL_NONE;
+                if (v.usb_running && ov_mtp_is_stream_busy()) {
+                    show_toast(&v, "Wait until the USB transfer finishes", ov_rgb(0xD9, 0xB4, 0x5A));
+                } else {
+                    v.usb_root_user_on = true;
+                    ov_mtp_set_root_user_enabled(true);
+                    if (v.usb_running) {
+                        usb_stop(&v);
+                        usb_start(&v);
+                    }
+                    show_toast(&v, "Root USER NAND over USB: ON", ov_rgb(0xD9, 0xB4, 0x5A));
+                }
+            }
+            render_frame();
+            continue;
+        }
         if (v.modal == V2_MODAL_CONFIRM_DELETE) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
-                if (ov_fs_delete_safe(v.fs.confirm_target_path)) {
+                char reason[192];
+                bool protected_path = ov_path_is_delete_protected(v.fs.confirm_target_path, reason, sizeof(reason));
+                bool deleted = false;
+                if (!protected_path) {
+                    deleted = (v.fs.active_tab == TAB_USER_ROOT)
+                        ? ov_fs_delete_user_root(v.fs.confirm_target_path)
+                        : ov_fs_delete_safe(v.fs.confirm_target_path);
+                }
+                if (protected_path) {
+                    show_toast(&v, reason, ov_rgb(0xD9, 0xB4, 0x5A));
+                } else if (deleted) {
                     show_toast(&v, "Deleted successfully", ov_rgb(0x7A, 0xC2, 0x83));
                     refresh_all(&v);
                 } else {
@@ -1110,6 +1366,13 @@ int main(int argc, char *argv[]) {
 
         if (v.modal == V2_MODAL_CONFIRM_NUP_INSTALL) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
+            else if (kdown & HidNpadButton_StickL) {
+                v.install_to_sd = !v.install_to_sd;
+                if (v.pending_is_queue) prepare_nup_queue_confirm(&v);
+                else ov_nup_preflight_target(&v.nup, v.pending_nup_path, v.install_to_sd, &v.pending_pf);
+                show_toast(&v, v.install_to_sd ? "Install target: SD Card (HOME)" : "Install target: NAND (HOME)",
+                           ov_rgb(0x6F, 0xA8, 0x9B));
+            }
             else if (kdown & HidNpadButton_X) {
                 v.pending_auto_delete = !v.pending_auto_delete;
             } else if (v.pending_pf.journal_pending && (kdown & HidNpadButton_Y)) {
@@ -1486,6 +1749,21 @@ int main(int argc, char *argv[]) {
         // ---- per-tab actions ----
         if (v.tab == V2_TAB_USB) {
             if ((kdown & HidNpadButton_X) && !v.usb_running) usb_start(&v);
+            else if (kdown & HidNpadButton_Y) {
+                if (v.usb_running && ov_mtp_is_stream_busy()) {
+                    show_toast(&v, "Wait until the USB transfer finishes", ov_rgb(0xD9, 0xB4, 0x5A));
+                } else if (v.usb_root_user_on) {
+                    v.usb_root_user_on = false;
+                    ov_mtp_set_root_user_enabled(false);
+                    if (v.usb_running) {
+                        usb_stop(&v);
+                        usb_start(&v);
+                    }
+                    show_toast(&v, "Root USER NAND over USB: OFF", ov_rgb(0x6F, 0xA8, 0x9B));
+                } else {
+                    v.modal = V2_MODAL_CONFIRM_USER_ROOT_USB;
+                }
+            }
         } else if (v.tab == V2_TAB_NUP) {
             if (kdown & HidNpadButton_X) {
                 v.nup.view_mode = (OvNupView)(((int)v.nup.view_mode + 1) % 3);
@@ -1522,7 +1800,11 @@ int main(int argc, char *argv[]) {
                     ov_nup_scan(&v.nup, v.fs.user_info.mounted);
                     clamp_list(v.nup.count, &v.nup_sel, &v.nup_scroll, 6);
                     clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
-                    show_toast(&v, "Rescanned NAND user:/project_spider/", ov_rgb(0x6F, 0xA8, 0x9B));
+                    show_toast(&v, "Rescanned NAND user:/project_spider/ + SD card", ov_rgb(0x6F, 0xA8, 0x9B));
+                } else if (kdown & HidNpadButton_StickL) {
+                    v.install_to_sd = !v.install_to_sd;
+                    show_toast(&v, v.install_to_sd ? "Install target: SD Card (HOME)" : "Install target: NAND (HOME)",
+                               ov_rgb(0x6F, 0xA8, 0x9B));
                 }
             } else if (v.nup.view_mode == OV_NUP_VIEW_HOME) {
                 if ((kdown & HidNpadButton_A) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
@@ -1670,6 +1952,7 @@ int main(int argc, char *argv[]) {
     ov_icons_shutdown();
     ov_nup_exit();
     ov_fs_exit(&v.fs);
+    ov_audio_stop();
     ov_gfx_shutdown();
     framebufferClose(&fb);
     return 0;

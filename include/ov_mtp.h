@@ -21,6 +21,10 @@ void ov_mtp_sync_ui(AppState *st);
 // Returns true while a Direct NUP Install stream is receiving or finalizing to HOME.
 bool ov_mtp_is_stream_busy(void);
 
+// Opt-in exposure of "5: Root USER NAND (user:/)". OFF by default on every boot.
+void ov_mtp_set_root_user_enabled(bool enabled);
+bool ov_mtp_root_user_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

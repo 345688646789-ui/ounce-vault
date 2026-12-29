@@ -75,6 +75,24 @@ struct FileSystemProxyImpl {
     virtual void CloseDirectory(FsDir *d) = 0;
 
     virtual bool MultiThreadTransfer(s64 size, bool read) { return true; }
+
+    /* OunceVault: the 64-bit size the host declared for an incoming object
+       (SendObjectPropList 0x9808, or the SendObject data header for < 4 GiB).
+       Called after OpenFile and before the first WriteFile. Unlike SetFileSize it
+       never allocates storage, so real storages keep the default no-op. */
+    virtual void SetIncomingObjectSize(const char *path, s64 size) { (void)path; (void)size; }
+
+    /* OunceVault: compute SHA-256 of an object (max_len == 0 means full file). */
+    /* OunceVault: refuse delete/move/rename of protected paths before changing any state. */
+    virtual Result CheckProtectedMutation(const char* path, const char* operation) {
+        (void)path; (void)operation;
+        return 0;
+    }
+
+    virtual Result GetFileSha256(const char *path, u64 max_len, u8 out_hash[32], u64 *out_hashed_size) {
+        (void)path; (void)max_len; (void)out_hash; (void)out_hashed_size;
+        return MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen);
+    }
 };
 
 using FsEntries = std::vector<std::shared_ptr<FileSystemProxyImpl>>;

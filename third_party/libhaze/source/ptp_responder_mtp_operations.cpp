@@ -14,6 +14,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <haze.hpp>
+#include <vector>
 #include <haze/ptp_data_builder.hpp>
 #include <haze/ptp_data_parser.hpp>
 #include <haze/ptp_responder_types.hpp>
@@ -463,6 +464,13 @@ namespace haze {
 
             /* Create with size=0 so multi-GB files don't block USB and timeout OpenMTP during preallocation. */
             R_TRY(Fs(newobj).CreateFile(newobj->GetName(), 0, flags));
+            /* OunceVault: remember the declared 64-bit size now. Chunked uploads via
+               SendPartialObject (0x95C2) never reach SendObject, so without this a
+               Direct NUP stream never learns its total size and CloseFile after the
+               first 16 MiB chunk treats the chunk as the end of the file. */
+            if (prop_list.size > 0 && prop_list.size != 0xFFFFFFFFFFFFFFFFULL) {
+                Fs(newobj).SetIncomingObjectSize(newobj->GetName(), static_cast<s64>(prop_list.size));
+            }
             WriteCallbackFile(CallbackType_CreateFile, newobj->GetName());
             m_send_object_id = new_object_info.object_id;
         }
@@ -507,6 +515,7 @@ namespace haze {
 
         /* Add a new object in the database with the new name. */
         PtpObject *newobj;
+        bool renamed_is_dir = false;
         {
             /* Find the last path separator in the existing object name. */
             char *pathsep = std::strrchr(obj->m_name, '/');
@@ -529,8 +538,11 @@ namespace haze {
                 }
             };
 
+            /* Renaming changes the protected object's location just like moving it. */
+            R_TRY(Fs(obj).CheckProtectedMutation(obj->GetName(), "Rename"));
+
             /* Get the old object type. */
-            FsDirEntryType entry_type;
+            FsDirEntryType entry_type{};
             R_TRY(Fs(obj).GetEntryType(obj->GetName(), std::addressof(entry_type)));
 
             /* Attempt to rename the object on the filesystem. */
@@ -541,13 +553,35 @@ namespace haze {
                 R_TRY(Fs(obj).RenameFile(obj->GetName(), newobj->GetName()));
                 WriteCallbackRename(CallbackType_RenameFile, obj->GetName(), newobj->GetName());
             }
+            renamed_is_dir = entry_type == FsDirEntryType_Dir;
         }
+
+        /* Remember paths: children cached below a renamed folder must follow it. */
+        std::vector<char> old_full(std::strlen(obj->GetName()) + 1);
+        std::strcpy(old_full.data(), obj->GetName());
+        std::vector<char> new_full(std::strlen(newobj->GetName()) + 1);
+        std::strcpy(new_full.data(), newobj->GetName());
 
         /* Unregister and free the old object. */
         m_object_database.DeleteObject(obj);
 
+        /* A staged upload can replace an existing protected NRO in place.
+           Keep the handle returned to the host for that uploaded file. */
+        {
+            const std::string old_name(old_full.data());
+            const std::string staged_name = std::string(new_full.data()) + ".ovpart";
+            if (!renamed_is_dir && newobj->GetIsRegistered() &&
+                strcasecmp(old_name.c_str(), staged_name.c_str()) == 0) {
+                m_object_database.UnregisterObject(newobj);
+            }
+        }
+
         /* Register the new object. */
         m_object_database.RegisterObject(newobj, object_id);
+
+        if (renamed_is_dir) {
+            R_TRY(m_object_database.RetargetDescendants(old_full.data(), new_full.data()));
+        }
 
         /* Write the success response. */
         R_RETURN(this->WriteResponse(PtpResponseCode_Ok));

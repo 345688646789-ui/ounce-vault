@@ -112,6 +112,17 @@ namespace haze {
             R_CATCH(haze::ResultInvalidArgument) {
                 R_TRY(this->WriteResponse(PtpResponseCode_GeneralError));
             }
+            R_CATCH(haze::ResultInvalidParentObject) {
+                R_TRY(this->WriteResponse(PtpResponseCode_InvalidParentObject));
+            }
+            R_CATCH(haze::ResultDestinationExists) {
+                /* No dedicated PTP code for "name already exists"; InvalidParameter is reported
+                   and the host turns it into a clear "already exists" message. */
+                R_TRY(this->WriteResponse(PtpResponseCode_InvalidParameter));
+            }
+            R_CATCH(haze::ResultAccessDenied) {
+                R_TRY(this->WriteResponse(PtpResponseCode_AccessDenied));
+            }
             R_CATCH_MODULE(fs) {
                 /* Errors from fs are typically recoverable. */
                 R_TRY(this->WriteResponse(PtpResponseCode_GeneralError));
@@ -148,12 +159,17 @@ namespace haze {
             case PtpOperationCode_SendObjectInfo:             R_RETURN(this->SendObjectInfo(dp));          break;
             case PtpOperationCode_SendObject:                 R_RETURN(this->SendObject(dp));              break;
             case PtpOperationCode_DeleteObject:               R_RETURN(this->DeleteObject(dp));            break;
+            case PtpOperationCode_MoveObject:                 R_RETURN(this->MoveObject(dp));              break;
             case PtpOperationCode_MtpGetObjectPropsSupported: R_RETURN(this->GetObjectPropsSupported(dp)); break;
             case PtpOperationCode_MtpGetObjectPropDesc:       R_RETURN(this->GetObjectPropDesc(dp));       break;
             case PtpOperationCode_MtpGetObjectPropValue:      R_RETURN(this->GetObjectPropValue(dp));      break;
             case PtpOperationCode_MtpSetObjectPropValue:      R_RETURN(this->SetObjectPropValue(dp));      break;
             case PtpOperationCode_MtpGetObjPropList:          R_RETURN(this->GetObjectPropList(dp));       break;
             case PtpOperationCode_MtpSendObjectPropList:      R_RETURN(this->SendObjectPropList(dp));      break;
+            case PtpOperationCode_AndroidGetPartialObject64:  R_RETURN(this->GetPartialObject64(dp));      break;
+            case PtpOperationCode_AndroidSendPartialObject:   R_RETURN(this->SendPartialObject(dp));       break;
+            case PtpOperationCode_AndroidTruncateObject:      R_RETURN(this->TruncateObject(dp));          break;
+            case PtpOperationCode_OvGetObjectSha256:          R_RETURN(this->OvGetObjectSha256(dp));       break;
             default:
             {
                 R_THROW(haze::ResultOperationNotSupported());

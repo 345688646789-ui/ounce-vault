@@ -266,6 +266,7 @@ bool convert_plan_stream(const Library *L, NupStream *stream, ConvertPlan *plan,
     if (!stream) return false;
     Nup *n = nup_open(nup_stream_read, stream, stream->size, err, errn);
     if (!n) return false;
+    nup_adopt_size(n, nup_stream_size(stream));
     const NupTitle *b = nup_base(n), *t = nup_newest(n);
     if (!b || !t) {
         snprintf(err, errn, "The NUP does not contain a game.");
@@ -879,6 +880,7 @@ static bool convert_run_impl(Library *L, const ConvertPlan *plan, int program, b
         d.stream = stream;
         d.nup = nup_open(nup_stream_read, stream, stream->size, err, errn);
         if (!d.nup) return false;
+        nup_adopt_size(d.nup, nup_stream_size(stream));
         {
             char perr[160] = "";
             if (!nup_stream_prepare(stream, d.nup, perr, sizeof(perr)))

@@ -14,6 +14,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <haze.hpp>
+#include <vector>
+#include <strings.h>
 #include <haze/ptp_data_builder.hpp>
 #include <haze/ptp_data_parser.hpp>
 #include <haze/ptp_responder_types.hpp>
@@ -429,6 +431,11 @@ namespace haze {
         } else {
             const u32 create_flags = (info.object_compressed_size >= 0xFFFF0000u) ? FsCreateOption_BigFile : 0;
             R_TRY(Fs(obj).CreateFile(obj->GetName(), 0, create_flags));
+            /* OunceVault: keep the 32-bit declared size for chunked SendPartialObject
+               uploads. 0xFFFFFFFF is the >= 4 GiB sentinel and is not a real size. */
+            if (info.object_compressed_size > 0 && info.object_compressed_size != 0xFFFFFFFFu) {
+                Fs(obj).SetIncomingObjectSize(obj->GetName(), static_cast<s64>(info.object_compressed_size));
+            }
             WriteCallbackFile(CallbackType_CreateFile, obj->GetName());
             m_send_object_id = new_object_info.object_id;
         }
@@ -473,11 +480,17 @@ namespace haze {
         if (m_send_prop_list) {
             file_size = m_send_prop_list->size;
             known_size = true;
+            /* OunceVault: the prop-list path never called SetFileSize, so a virtual
+               sink (Direct NUP stream) never learned the declared 64-bit size. */
+            if (file_size > 0) {
+                Fs(obj).SetIncomingObjectSize(obj->GetName(), static_cast<s64>(file_size));
+            }
         } else if (data_header.length != 0xFFFFFFFFu && data_header.length >= sizeof(PtpUsbBulkContainer)) {
             /* Got the real file size (< 4 GiB). */
             file_size = data_header.length - sizeof(PtpUsbBulkContainer);
             known_size = true;
             R_TRY(Fs(obj).SetFileSize(std::addressof(file), file_size));
+            Fs(obj).SetIncomingObjectSize(obj->GetName(), static_cast<s64>(file_size));
         } else {
             /* Unknown or >= 4 GiB streaming transfer: start at 0 and grow as written. */
             R_TRY(Fs(obj).SetFileSize(std::addressof(file), 0));
@@ -547,11 +560,15 @@ namespace haze {
         const auto it = std::find_if(m_fs_entries.cbegin(), m_fs_entries.cend(), [object_id](auto& e){
             return object_id == e.storage_id;
         });
-        R_UNLESS(it == m_fs_entries.cend(), haze::ResultInvalidObjectId());
+        if (it != m_fs_entries.cend()) {
+            R_TRY(it->impl->CheckProtectedMutation("/", "DeleteObject"));
+            R_THROW(haze::ResultInvalidObjectId());
+        }
 
         /* Check if we know about the object. If we don't, it's an error. */
         auto * const obj = m_object_database.GetObjectById(object_id);
         R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+        R_TRY(Fs(obj).CheckProtectedMutation(obj->GetName(), "DeleteObject"));
 
         /* Figure out what type of object this is. */
         FsDirEntryType entry_type;
@@ -570,6 +587,322 @@ namespace haze {
         m_object_database.DeleteObject(obj);
 
         /* Write the success response. */
+        R_RETURN(this->WriteResponse(PtpResponseCode_Ok));
+    }
+
+
+    namespace {
+
+        bool IsPathPrefixOf(const char *prefix, const char *path) {
+            /* Case-insensitive (SD filesystems are case-insensitive); prefix must end on a separator. */
+            const size_t n = std::strlen(prefix);
+            return std::strlen(path) > n && path[n] == '/' && strncasecmp(prefix, path, n) == 0;
+        }
+
+    }
+
+    Result PtpResponder::MoveObject(PtpDataParser &dp) {
+        /* Standard MTP MoveObject (0x1019): [object, target storage, target parent]. */
+        u32 object_id = 0, target_storage_id = 0, target_parent_id = 0;
+        R_TRY(dp.Read(std::addressof(object_id)));
+        R_TRY(dp.Read(std::addressof(target_storage_id)));
+        R_TRY(dp.Read(std::addressof(target_parent_id)));
+        R_TRY(dp.Finalize());
+
+        /* Storage roots can never be moved. */
+        for (const auto &e : m_fs_entries) {
+            if (object_id == e.storage_id) {
+                R_TRY(e.impl->CheckProtectedMutation("/", "MoveObject"));
+                R_THROW(haze::ResultAccessDenied());
+            }
+        }
+
+        auto *obj = m_object_database.GetObjectById(object_id);
+        R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+        R_TRY(Fs(obj).CheckProtectedMutation(obj->GetName(), "MoveObject"));
+
+        const u32 src_storage_id = obj->GetStorageId();
+
+        /* 0 / 0xFFFFFFFF for the storage means "same storage as the object". */
+        if (target_storage_id == 0 || target_storage_id == PtpGetObjectHandles_AllStorage) {
+            target_storage_id = src_storage_id;
+        }
+        const auto st_it = std::find_if(m_fs_entries.cbegin(), m_fs_entries.cend(), [target_storage_id](auto &e) {
+            return target_storage_id == e.storage_id;
+        });
+        R_UNLESS(st_it != m_fs_entries.cend(), haze::ResultInvalidStorageId());
+
+        /* Only moves inside one and the same real filesystem storage are supported
+           (no cross-storage copies, nothing in/out of the virtual Direct NUP streams). */
+        R_UNLESS(target_storage_id == src_storage_id, haze::ResultAccessDenied());
+        {
+            const char *fs_name = st_it->impl->GetName();
+            R_UNLESS(fs_name != nullptr && std::strncmp(fs_name, "stream", 6) != 0, haze::ResultAccessDenied());
+        }
+
+        /* Resolve the destination parent: 0 / 0xFFFFFFFF means the storage root. */
+        if (target_parent_id == 0 || target_parent_id == PtpGetObjectHandles_RootParent) {
+            target_parent_id = target_storage_id;
+        }
+        auto *parent = m_object_database.GetObjectById(target_parent_id);
+        R_UNLESS(parent != nullptr, haze::ResultInvalidParentObject());
+        R_UNLESS(parent->GetStorageId() == src_storage_id, haze::ResultInvalidParentObject());
+
+        if (target_parent_id != target_storage_id) {
+            FsDirEntryType parent_type;
+            R_TRY(Fs(parent).GetEntryType(parent->GetName(), std::addressof(parent_type)));
+            R_UNLESS(parent_type == FsDirEntryType_Dir, haze::ResultInvalidParentObject());
+        }
+
+        /* Figure out what is being moved. */
+        FsDirEntryType entry_type;
+        R_TRY(Fs(obj).GetEntryType(obj->GetName(), std::addressof(entry_type)));
+
+        /* Already in that folder: nothing to do. */
+        if (obj->GetParentId() == target_parent_id) {
+            R_RETURN(this->WriteResponse(PtpResponseCode_Ok));
+        }
+
+        /* A folder cannot be moved into itself or into one of its descendants. */
+        if (entry_type == FsDirEntryType_Dir) {
+            R_UNLESS(target_parent_id != object_id, haze::ResultAccessDenied());
+            R_UNLESS(!IsPathPrefixOf(obj->GetName(), parent->GetName()), haze::ResultAccessDenied());
+        }
+
+        /* Build the destination path: <parent path>/<basename>. */
+        const char *base = std::strrchr(obj->GetName(), '/');
+        R_UNLESS(base != nullptr && base[1] != '\x00', haze::ResultInvalidObjectId());
+        base++;
+
+        const size_t parent_len = std::strlen(parent->GetName());
+        const size_t base_len   = std::strlen(base);
+        R_UNLESS(parent_len + 1 + base_len < FS_MAX_PATH + 16, haze::ResultAccessDenied());
+        std::vector<char> dest(parent_len + 1 + base_len + 1);
+        std::memcpy(dest.data(), parent->GetName(), parent_len);
+        dest[parent_len] = '/';
+        std::memcpy(dest.data() + parent_len + 1, base, base_len + 1);
+
+        /* Refuse to overwrite an existing file/folder with the same name. */
+        {
+            FsDirEntryType existing_type;
+            const Result ex = Fs(obj).GetEntryType(dest.data(), std::addressof(existing_type));
+            if (R_SUCCEEDED(ex)) {
+                R_THROW(haze::ResultDestinationExists());
+            }
+        }
+        /* Drop a stale cached object that sits at the destination path (if any). */
+        if (auto *stale = m_object_database.GetObjectByName(dest.data()); stale != nullptr && stale != obj) {
+            m_object_database.DeleteObject(stale);
+            obj = m_object_database.GetObjectById(object_id);
+            parent = m_object_database.GetObjectById(target_parent_id);
+            R_UNLESS(obj != nullptr && parent != nullptr, haze::ResultInvalidObjectId());
+        }
+
+        /* Keep the old path for descendant fix-up. */
+        std::vector<char> old_path(std::strlen(obj->GetName()) + 1);
+        std::strcpy(old_path.data(), obj->GetName());
+
+        /* Perform the instant server-side move. */
+        if (entry_type == FsDirEntryType_Dir) {
+            R_TRY(Fs(obj).RenameDirectory(old_path.data(), dest.data()));
+            WriteCallbackRename(CallbackType_RenameFolder, old_path.data(), dest.data());
+        } else {
+            R_TRY(Fs(obj).RenameFile(old_path.data(), dest.data()));
+            WriteCallbackRename(CallbackType_RenameFile, old_path.data(), dest.data());
+        }
+
+        /* Update the object database so later listings/downloads/deletes see the new path. */
+        R_TRY(m_object_database.RetargetObject(obj, dest.data(), target_parent_id, std::addressof(obj)));
+        if (entry_type == FsDirEntryType_Dir) {
+            R_TRY(m_object_database.RetargetDescendants(old_path.data(), dest.data()));
+        }
+
+        R_RETURN(this->WriteResponse(PtpResponseCode_Ok));
+    }
+
+
+    Result PtpResponder::GetPartialObject64(PtpDataParser &dp) {
+        PtpDataBuilder db(m_buffers->usb_bulk_write_buffer, std::addressof(m_usb_server));
+
+        u32 object_id = 0, offset_lo = 0, offset_hi = 0, max_bytes = 0;
+        R_TRY(dp.Read(std::addressof(object_id)));
+        R_TRY(dp.Read(std::addressof(offset_lo)));
+        R_TRY(dp.Read(std::addressof(offset_hi)));
+        R_TRY(dp.Read(std::addressof(max_bytes)));
+        R_TRY(dp.Finalize());
+
+        auto * const obj = m_object_database.GetObjectById(object_id);
+        R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+
+        FsFile file;
+        R_TRY(Fs(obj).OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
+        ON_SCOPE_EXIT { Fs(obj).CloseFile(std::addressof(file)); };
+
+        s64 file_size = 0;
+        R_TRY(Fs(obj).GetFileSize(std::addressof(file), std::addressof(file_size)));
+
+        const u64 base_off = (static_cast<u64>(offset_hi) << 32) | static_cast<u64>(offset_lo);
+        u64 read_len = 0;
+        if (file_size > 0 && base_off < static_cast<u64>(file_size)) {
+            read_len = std::min<u64>(static_cast<u64>(max_bytes), static_cast<u64>(file_size) - base_off);
+        }
+
+        R_TRY(db.AddDataHeader(m_request_header, read_len));
+
+        WriteCallbackFile(CallbackType_ReadBegin, obj->GetName());
+        ON_SCOPE_EXIT { WriteCallbackFile(CallbackType_ReadEnd, obj->GetName()); };
+
+        if (read_len > 0) {
+            auto mode = sphaira::thread::Mode::MultiThreaded;
+            if (!Fs(obj).MultiThreadTransfer(static_cast<s64>(read_len), true)) {
+                mode = sphaira::thread::Mode::SingleThreadedIfSmaller;
+            }
+            R_TRY(sphaira::thread::Transfer(static_cast<s64>(read_len),
+                [this, &file, &obj, base_off](void* data, s64 off, s64 size, u64* bytes_read) -> Result {
+                    R_TRY(Fs(obj).ReadFile(std::addressof(file), static_cast<s64>(base_off) + off, data, size, FsReadOption_None, bytes_read));
+                    R_SUCCEED();
+                },
+                [this, &db, base_off](const void* data, s64 off, s64 size) -> Result {
+                    R_TRY(db.AddBuffer((const u8*)data, size));
+                    WriteCallbackProgress(CallbackType_ReadProgress, static_cast<s64>(base_off) + off, size);
+                    R_SUCCEED();
+                }, mode
+            ));
+        }
+
+        R_TRY(db.Commit());
+
+        const u32 actual = static_cast<u32>(read_len);
+        R_RETURN(this->WriteResponse(PtpResponseCode_Ok, actual));
+    }
+
+    Result PtpResponder::SendPartialObject(PtpDataParser &rdp) {
+        u32 object_id = 0, offset_lo = 0, offset_hi = 0, send_len = 0;
+        R_TRY(rdp.Read(std::addressof(object_id)));
+        R_TRY(rdp.Read(std::addressof(offset_lo)));
+        R_TRY(rdp.Read(std::addressof(offset_hi)));
+        R_TRY(rdp.Read(std::addressof(send_len)));
+        R_TRY(rdp.Finalize());
+
+        PtpDataParser dp(m_buffers->usb_bulk_read_buffer, std::addressof(m_usb_server));
+
+        PtpUsbBulkContainer data_header;
+        R_TRY(dp.Read(std::addressof(data_header)));
+        R_UNLESS(data_header.type == PtpUsbBulkContainerType_Data,  haze::ResultUnknownRequestType());
+        R_UNLESS(data_header.code == m_request_header.code,         haze::ResultOperationNotSupported());
+        R_UNLESS(data_header.trans_id == m_request_header.trans_id, haze::ResultOperationNotSupported());
+
+        auto * const obj = m_object_database.GetObjectById(object_id);
+        R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+
+        /* OunceVault: a chunked upload declares its 64-bit size in SendObjectPropList.
+           Hand it to the filesystem before the stream is opened so the Direct NUP
+           sink knows the real total (never the 0xFFFFFFFF 32-bit sentinel). */
+        if (m_send_prop_list && m_send_prop_list->size > 0 &&
+            m_send_prop_list->size != 0xFFFFFFFFFFFFFFFFULL) {
+            Fs(obj).SetIncomingObjectSize(obj->GetName(), static_cast<s64>(m_send_prop_list->size));
+        }
+
+        FsFile file;
+        R_TRY(Fs(obj).OpenFile(obj->GetName(), FsOpenMode_Write | FsOpenMode_Append, std::addressof(file)));
+        ON_SCOPE_EXIT { Fs(obj).CloseFile(std::addressof(file)); };
+
+        const u64 base_off = (static_cast<u64>(offset_hi) << 32) | static_cast<u64>(offset_lo);
+        u64 expected_len = send_len;
+        if (data_header.length != 0xFFFFFFFFu && data_header.length >= sizeof(PtpUsbBulkContainer)) {
+            expected_len = std::min<u64>(expected_len, data_header.length - sizeof(PtpUsbBulkContainer));
+        }
+
+        WriteCallbackFile(CallbackType_WriteBegin, obj->GetName());
+        ON_SCOPE_EXIT { WriteCallbackFile(CallbackType_WriteEnd, obj->GetName()); };
+
+        u64 written = 0;
+        Result xfer_res = ResultSuccess();
+        if (expected_len > 0) {
+            auto mode = sphaira::thread::Mode::MultiThreaded;
+            if (!Fs(obj).MultiThreadTransfer(static_cast<s64>(expected_len), false)) {
+                mode = sphaira::thread::Mode::SingleThreaded;
+            }
+            bool is_done = false;
+            xfer_res = sphaira::thread::Transfer(static_cast<s64>(expected_len),
+                [this, &dp, &is_done](void* data, s64 off, s64 size, u64* bytes_read) -> Result {
+                    (void)off;
+                    if (is_done) {
+                        *bytes_read = 0;
+                        R_SUCCEED();
+                    }
+                    u32 bytes_received = 0;
+                    const Result read_res = dp.ReadBuffer((u8*)data, size, std::addressof(bytes_received));
+                    *bytes_read = bytes_received;
+                    if (haze::ResultEndOfTransmission::Includes(read_res)) {
+                        is_done = true;
+                        R_SUCCEED();
+                    }
+                    R_RETURN(read_res);
+                },
+                [this, &file, &obj, base_off, &written](const void* data, s64 off, s64 size) -> Result {
+                    R_TRY(Fs(obj).WriteFile(std::addressof(file), static_cast<s64>(base_off) + off, data, size, 0));
+                    WriteCallbackProgress(CallbackType_WriteProgress, static_cast<s64>(base_off) + off, size);
+                    written += size;
+                    R_SUCCEED();
+                }, mode
+            );
+        }
+
+        /* Always consume any trailing ZLP (when 12 + expected_len is a USB packet
+           boundary) and drain unread Data container bytes if WriteFile failed, so
+           Bulk OUT stays synchronized and the MTP session stays open for diagnostics. */
+        const Result fin_res = dp.Finalize();
+        if (R_FAILED(xfer_res)) {
+            R_TRY(fin_res);
+            R_RETURN(this->WriteResponse(PtpResponseCode_GeneralError));
+        }
+        R_TRY(fin_res);
+
+        const u32 actual = static_cast<u32>(written);
+        R_RETURN(this->WriteResponse(PtpResponseCode_Ok, actual));
+    }
+
+    Result PtpResponder::TruncateObject(PtpDataParser &dp) {
+        u32 object_id = 0, size_lo = 0, size_hi = 0;
+        R_TRY(dp.Read(std::addressof(object_id)));
+        R_TRY(dp.Read(std::addressof(size_lo)));
+        R_TRY(dp.Read(std::addressof(size_hi)));
+        R_TRY(dp.Finalize());
+
+        auto * const obj = m_object_database.GetObjectById(object_id);
+        R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+
+        FsFile file;
+        R_TRY(Fs(obj).OpenFile(obj->GetName(), FsOpenMode_Write, std::addressof(file)));
+        ON_SCOPE_EXIT { Fs(obj).CloseFile(std::addressof(file)); };
+
+        const s64 new_size = static_cast<s64>((static_cast<u64>(size_hi) << 32) | static_cast<u64>(size_lo));
+        R_TRY(Fs(obj).SetFileSize(std::addressof(file), new_size));
+        R_RETURN(this->WriteResponse(PtpResponseCode_Ok));
+    }
+
+    Result PtpResponder::OvGetObjectSha256(PtpDataParser &dp) {
+        PtpDataBuilder db(m_buffers->usb_bulk_write_buffer, std::addressof(m_usb_server));
+
+        u32 object_id = 0, max_lo = 0, max_hi = 0;
+        R_TRY(dp.Read(std::addressof(object_id)));
+        R_TRY(dp.Read(std::addressof(max_lo)));
+        R_TRY(dp.Read(std::addressof(max_hi)));
+        R_TRY(dp.Finalize());
+
+        auto * const obj = m_object_database.GetObjectById(object_id);
+        R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
+
+        const u64 max_len = (static_cast<u64>(max_hi) << 32) | static_cast<u64>(max_lo);
+        u8 hash[32] = {};
+        u64 hashed_size = 0;
+        R_TRY(Fs(obj).GetFileSha256(obj->GetName(), max_len, hash, std::addressof(hashed_size)));
+
+        R_TRY(db.AddDataHeader(m_request_header, sizeof(u64) + sizeof(hash)));
+        R_TRY(db.Add<u64>(hashed_size));
+        R_TRY(db.AddBuffer(hash, sizeof(hash)));
+        R_TRY(db.Commit());
         R_RETURN(this->WriteResponse(PtpResponseCode_Ok));
     }
 

@@ -167,14 +167,27 @@ static bool rd(Nup *n, uint64_t off, void *buf, size_t len) {
     if (off < n->cache_at || off + len > n->cache_at + n->cache_len) {
         uint64_t want = n->size - off < CHUNK ? n->size - off : CHUNK;
         if (n->read(n->user, off, n->cache, (size_t)want)) {
-            n->cache_len = 0;
-            return false;
+            /* A stream opened before the host declared the size keeps n->size =
+               UINT64_MAX, so this prefetch can run past the real end of the file.
+               The bytes actually requested are still inside the file: retry just those. */
+            if (want > len && n->read(n->user, off, n->cache, len) == 0) {
+                want = len;
+            } else {
+                n->cache_len = 0;
+                return false;
+            }
         }
         n->cache_at = off;
         n->cache_len = want;
     }
     memcpy(buf, n->cache + (off - n->cache_at), len);
     return true;
+}
+
+
+void nup_adopt_size(Nup *n, uint64_t size) {
+    /* The stream size can become known after nup_open() captured it. */
+    if (n && size && size != UINT64_MAX && size < n->size) n->size = size;
 }
 
 void nup_close(Nup *n) {
@@ -1284,6 +1297,20 @@ static void damaged(const Nup *n, const uint8_t *e, const char *what, char *err,
     snprintf(err, errn, "The game file %s %s.", name, what);
 }
 
+static void log_checksum_mismatch(const Nup *n, const uint8_t *e, const uint8_t got[32]) {
+    char name[128];
+    name_of(n, e, name, sizeof(name));
+    const uint8_t *want = e + 0x20;
+    app_log("NUP checksum mismatch: %s off=%llu size=%llu stored=%llu codec=%u got=%02x%02x%02x%02x%02x%02x%02x%02x want=%02x%02x%02x%02x%02x%02x%02x%02x",
+            name,
+            (unsigned long long)rd64(e + 16),
+            (unsigned long long)rd64(e + 8),
+            (unsigned long long)rd64(e + 24),
+            (unsigned)e[0x40],
+            got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7],
+            want[0], want[1], want[2], want[3], want[4], want[5], want[6], want[7]);
+}
+
 typedef struct {
     NupWriteFn write;
     void *user;
@@ -1445,6 +1472,7 @@ static bool write_image(Nup *n, const Build *b, uint8_t *wbuf, uint8_t *rbuf, Wr
         uint8_t digest[32];
         fsha256_final(&h, digest);
         if (memcmp(digest, e + 0x20, 32)) {
+            log_checksum_mismatch(n, e, digest);
             damaged(n, e, "in the .nup fails its checksum: the dump is damaged. Dump or download it again", err, errn);
             return false;
         }
@@ -1599,6 +1627,7 @@ static bool write_image_multi(Nup *n, MultiOut *outs, Writer *writers, size_t no
         uint8_t digest[32];
         fsha256_final(&h, digest);
         if (memcmp(digest, e + 0x20, 32)) {
+            log_checksum_mismatch(n, e, digest);
             damaged(n, e, "in the .nup fails its checksum: the dump is damaged. Dump or download it again", err, errn);
             free(dsts); free(refs); return false;
         }
