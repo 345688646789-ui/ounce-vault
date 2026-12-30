@@ -18,7 +18,7 @@ DEPS_DIR    := /workspace/ounce-vault/reference/build-audit/deps
 
 APP_TITLE   := OunceVault
 APP_AUTHOR  := Port made by CATLANTERN with Grok Bot
-APP_VERSION := 2.0.0-b1
+APP_VERSION := 2.0.0-b4
 
 ARCH        := $(SWITCH2_CPU) -mtp=soft -fPIE
 COMMON_INC  := -Iinclude -Ivendor -Iseedswap_engine/source -Iseedswap_engine/source/compat \

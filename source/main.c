@@ -34,8 +34,10 @@ static void show_toast(V2State *v, const char *msg, uint32_t accent) {
 // [-] cycles the UI theme from anywhere (tabs, modals, progress pumps) and saves it to SD.
 static bool theme_hotkey(u64 kdown) {
     if (!(kdown & HidNpadButton_Minus)) return false;
-    ov_theme_set((ov_theme_get() + 1) % ov_theme_count());
-    ov_theme_save();
+    int next = (ov_theme_get() + 1) % ov_theme_count();
+    ov_theme_set(next);
+    if (g_v) g_v->theme_sel = next;
+    ov_ui_settings_save();
     return true;
 }
 
@@ -342,6 +344,10 @@ static void switch_tab(V2State *v, int dir) {
         if (!v->modinst.scanned) modinst_rescan(v);
     }
     if (v->tab == V2_TAB_FILES) refresh_all(v);
+    if (v->tab == V2_TAB_THEMES) {
+        v->theme_sel = ov_theme_get();
+        v->layout_sel = (int)ov_layout_get();
+    }
     ov_fs_refresh_space(&v->fs);
 }
 
@@ -476,6 +482,55 @@ static bool files_copy_pump(void *ctx) {
 }
 
 // ---------- actions ----------
+static uint64_t g_arcade_last_tick = 0;
+static bool     g_arcade_prev_touch = false;
+static int      g_arcade_last_tx = 0, g_arcade_last_ty = 0;
+
+static void arcade_update_progress(V2State *v) {
+    OvArcadeProgress *p = &v->arcade_prog;
+    memset(p, 0, sizeof(*p));
+    if (v->modal == V2_MODAL_PROGRESS) {
+        p->active = true;
+        p->frac = v->prog_total ? (float)((double)v->prog_done / (double)v->prog_total) : (v->prog_pct / 100.0f);
+        p->speed_mbps = v->prog_speed;
+        snprintf(p->title, sizeof(p->title), "%.127s", v->prog_file[0] ? v->prog_file : v->prog_title);
+        snprintf(p->stage, sizeof(p->stage), "%.159s", v->prog_stage);
+        return;
+    }
+    if (v->arcade_install_done) {
+        p->complete = true;
+        snprintf(p->title, sizeof(p->title), "%.127s", v->arcade_install_title);
+        return;
+    }
+    if (v->tab == V2_TAB_USB && v->usb_running) {
+        const OvMtpState *m = &v->fs.mtp;
+        if (m->transferring || m->stream_finalizing) {
+            p->active = true;
+            p->finalizing = m->stream_finalizing;
+            p->error = m->has_error;
+            p->frac = m->file_bytes_total ? (float)((double)m->file_bytes_done / (double)m->file_bytes_total) : 1.0f;
+            p->speed_mbps = m->speed_mbps;
+            snprintf(p->title, sizeof(p->title), "%.127s", m->current_file[0] ? m->current_file : m->op_label);
+            snprintf(p->stage, sizeof(p->stage), "%.159s", m->status_text);
+        } else if (m->stream_done_ok) {
+            p->complete = true;
+            snprintf(p->title, sizeof(p->title), "%.127s", m->current_file[0] ? m->current_file : m->status_text);
+        }
+    }
+}
+
+static void arcade_open_overlay(V2State *v) {
+    v->arcade_open = true;
+    v->arcade_install_done = false;
+    v->arcade_install_title[0] = 0;
+    g_arcade_last_tick = armGetSystemTick();
+    g_arcade_prev_touch = false;
+    ov_touch_reset();
+    arcade_update_progress(v);
+}
+
+static bool arcade_poll_and_step(V2State *v, PadState *pad, u64 kdown, u64 kheld);
+
 static uint64_t g_nup_last_render = 0;
 
 static bool nup_progress_pump(void *ctx, float frac, const char *stage) {
@@ -489,16 +544,33 @@ static bool nup_progress_pump(void *ctx, float frac, const char *stage) {
         v->prog_pct = pct;
     }
     if (stage && stage[0]) snprintf(v->prog_stage, sizeof(v->prog_stage), "%.159s", stage);
-    if (armTicksToNs(now - g_nup_last_render) >= 50000000ULL || frac >= 0.99f) {
+    uint64_t min_ns = v->arcade_open ? 16666666ULL : 50000000ULL;
+    if (armTicksToNs(now - g_nup_last_render) >= min_ns || frac >= 0.99f) {
         g_nup_last_render = now;
         padUpdate(g_pad);
-        render_frame();
-        u64 pk = padGetButtonsDown(g_pad) | touch_progress_buttons();
-        theme_hotkey(pk);
-    music_hotkey(pk);
-        if (pk & HidNpadButton_B) {
-            v->prog_cancel = true;
-            return false;
+        u64 kdown = padGetButtonsDown(g_pad);
+        u64 kheld = padGetButtons(g_pad);
+        if (v->arcade_open) {
+            arcade_update_progress(v);
+            theme_hotkey(kdown);
+            music_hotkey(kdown);
+            if (!arcade_poll_and_step(v, g_pad, kdown, kheld)) {
+                v->arcade_open = false;
+                ov_touch_reset();
+            }
+            render_frame();
+        } else {
+            render_frame();
+            u64 pk = kdown | touch_progress_buttons();
+            theme_hotkey(pk);
+            music_hotkey(pk);
+            if (pk & HidNpadButton_Y) {
+                arcade_open_overlay(v);
+                render_frame();
+            } else if (pk & HidNpadButton_B) {
+                v->prog_cancel = true;
+                return false;
+            }
         }
     }
     return appletMainLoop();
@@ -624,6 +696,10 @@ static void do_nup_install(V2State *v) {
             if (used + 1 < sizeof(v->post_nup_msg))
                 snprintf(v->post_nup_msg + used, sizeof(v->post_nup_msg) - used, " %s", bl_note);
         }
+        if (v->arcade_open) {
+            v->arcade_install_done = true;
+            snprintf(v->arcade_install_title, sizeof(v->arcade_install_title), "%.127s", v->pending_nup_name);
+        }
         v->modal = V2_MODAL_POST_NUP_INSTALL;
     } else {
         info_reset(v, v->prog_cancel ? "Install cancelled" : "HOME install failed", !v->prog_cancel);
@@ -692,6 +768,10 @@ static void do_nup_queue_install(V2State *v) {
     char bl_note[96] = "";
     if (ok_cnt > 0) ov_blacklist_auto_clear_on_install(bl_note, sizeof(bl_note));
 
+    if (v->arcade_open && fail_cnt == 0) {
+        v->arcade_install_done = true;
+        snprintf(v->arcade_install_title, sizeof(v->arcade_install_title), "Queue Complete (%d games)", ok_cnt);
+    }
     info_reset(v, fail_cnt == 0 ? "Queue Install Complete!" : "Queue Install Finished (with errors)", fail_cnt > 0);
     info_add(v, "Installed: %d / %d   •   Failed: %d   •   Sources auto-deleted: %d", ok_cnt, total, fail_cnt, del_cnt);
     if (bl_note[0]) info_add(v, "%s", bl_note);
@@ -1086,18 +1166,120 @@ static u64 touch_keys_to_pad(uint32_t keys) {
     if (keys & OV_KEY_MINUS) k |= HidNpadButton_Minus;
     if (keys & OV_KEY_LEFT) k |= HidNpadButton_Left;
     if (keys & OV_KEY_RIGHT) k |= HidNpadButton_Right;
+    if (keys & OV_KEY_L3) k |= HidNpadButton_StickL;
     return k;
 }
 
-// Progress overlays: only a tap on the Cancel hint / backdrop (-> B) is honoured.
+// Progress overlays: Cancel (-> B) or Play Arcade (-> Y) is honoured.
 static u64 touch_progress_buttons(void) {
     touch_poll_hw();
     OvTouchOut o;
     ov_touch_take(&o);
-    return touch_keys_to_pad(o.keys & OV_KEY_B);
+    return touch_keys_to_pad(o.keys & (OV_KEY_B | OV_KEY_Y));
+}
+
+static bool arcade_poll_and_step(V2State *v, PadState *pad, u64 kdown, u64 kheld) {
+    uint64_t now = armGetSystemTick();
+    float dt = (g_arcade_last_tick != 0)
+        ? (float)((double)armTicksToNs(now - g_arcade_last_tick) / 1e9)
+        : (1.0f / 60.0f);
+    g_arcade_last_tick = now;
+    if (dt < 0.001f) dt = 0.001f;
+    if (dt > 0.05f)  dt = 0.05f;
+
+    OvArcadeInput inp;
+    memset(&inp, 0, sizeof(inp));
+
+    #define MAP_ARC(padb, arcb) do { if (kheld & (padb)) inp.held |= (arcb); if (kdown & (padb)) inp.down |= (arcb); } while (0)
+    MAP_ARC(HidNpadButton_Left  | HidNpadButton_StickLLeft,  OV_ARC_LEFT);
+    MAP_ARC(HidNpadButton_Right | HidNpadButton_StickLRight, OV_ARC_RIGHT);
+    MAP_ARC(HidNpadButton_Up    | HidNpadButton_StickLUp,    OV_ARC_UP);
+    MAP_ARC(HidNpadButton_Down  | HidNpadButton_StickLDown,  OV_ARC_DOWN);
+    MAP_ARC(HidNpadButton_A,    OV_ARC_A);
+    MAP_ARC(HidNpadButton_B,    OV_ARC_B);
+    MAP_ARC(HidNpadButton_X,    OV_ARC_X);
+    MAP_ARC(HidNpadButton_Y,    OV_ARC_Y);
+    MAP_ARC(HidNpadButton_L,    OV_ARC_L);
+    MAP_ARC(HidNpadButton_R,    OV_ARC_R);
+    MAP_ARC(HidNpadButton_ZR,   OV_ARC_ZR);
+    MAP_ARC(HidNpadButton_Plus, OV_ARC_PLUS);
+    #undef MAP_ARC
+
+    HidAnalogStickState sl = padGetStickPos(pad, 0);
+    HidAnalogStickState sr = padGetStickPos(pad, 1);
+    inp.stick_lx = (float)sl.x / 32767.0f;
+    inp.stick_ly = -(float)sl.y / 32767.0f; // Switch +Y is up; arcade +Y is down
+    inp.stick_rx = (float)sr.x / 32767.0f;
+    inp.stick_ry = -(float)sr.y / 32767.0f;
+    if (inp.stick_lx > -0.14f && inp.stick_lx < 0.14f) inp.stick_lx = 0.0f;
+    if (inp.stick_ly > -0.14f && inp.stick_ly < 0.14f) inp.stick_ly = 0.0f;
+    if (inp.stick_rx > -0.14f && inp.stick_rx < 0.14f) inp.stick_rx = 0.0f;
+    if (inp.stick_ry > -0.14f && inp.stick_ry < 0.14f) inp.stick_ry = 0.0f;
+
+    // Raw continuous touchscreen samples for smooth Fruit Slice swipes & direct touch controls
+    static HidTouchScreenState states[17];
+    size_t n = hidGetTouchScreenStates(states, 17);
+    if (n > 17) n = 17;
+    bool now_down = g_arcade_prev_touch;
+    int  cur_x = g_arcade_last_tx;
+    int  cur_y = g_arcade_last_ty;
+    for (size_t k = n; k-- > 0;) {
+        const HidTouchScreenState *ts = &states[k];
+        if (g_touch_have_sample && ts->sampling_number <= g_touch_last_sample) continue;
+        g_touch_last_sample = ts->sampling_number;
+        g_touch_have_sample = true;
+        if (ts->count > 0) {
+            int tx = (int)ts->touches[0].x;
+            int ty = (int)ts->touches[0].y;
+            if (!now_down) inp.touch_just_pressed = true;
+            now_down = true;
+            cur_x = tx;
+            cur_y = ty;
+            if (inp.touch_sample_count < OV_ARCADE_MAX_TOUCH_SAMPLES) {
+                inp.touch_sx[inp.touch_sample_count] = (int16_t)tx;
+                inp.touch_sy[inp.touch_sample_count] = (int16_t)ty;
+                inp.touch_sample_count++;
+            }
+        } else {
+            if (now_down) inp.touch_just_released = true;
+            now_down = false;
+        }
+    }
+    inp.touch_down = now_down;
+    inp.touch_x = cur_x;
+    inp.touch_y = cur_y;
+    g_arcade_prev_touch = now_down;
+    g_arcade_last_tx = cur_x;
+    g_arcade_last_ty = cur_y;
+
+    return ov_arcade_step(&v->arcade, &inp, dt);
 }
 
 static void touch_select_row(V2State *v, int list, int idx, u64 *kdown, u64 *kheld) {
+    if (list == OV_LIST_THEMES) {
+        if (idx >= 0 && idx < ov_theme_count()) {
+            v->theme_focus_sec = 0;
+            v->theme_sel = idx;
+            ov_theme_set(idx);
+            ov_ui_settings_save();
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Theme: %s", ov_theme_name(idx));
+            show_toast(v, msg, ov_rgb(0x7A, 0xC2, 0x83));
+        }
+        return;
+    }
+    if (list == OV_LIST_LAYOUTS) {
+        if (idx >= 0 && idx < ov_layout_count()) {
+            v->theme_focus_sec = 1;
+            v->layout_sel = idx;
+            ov_layout_set((OvUiLayout)idx);
+            ov_ui_settings_save();
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Layout: %s", ov_layout_name(idx));
+            show_toast(v, msg, ov_rgb(0x6F, 0xA8, 0x9B));
+        }
+        return;
+    }
     int *sel = NULL, *scroll = NULL, count = 0, rows = 1;
     switch (list) {
     case OV_LIST_APPS:        sel = &v->app_sel; scroll = &v->app_scroll; count = v->apps.count; rows = 8; break;
@@ -1197,11 +1379,14 @@ static void touch_set_subtab(V2State *v, int group, int idx) {
 // Called once per main-loop frame, before input is dispatched.
 static void touch_apply(V2State *v, u64 *kdown, u64 *kheld) {
     bool busy = (v->tab == V2_TAB_USB && v->usb_running && ov_mtp_is_stream_busy());
-    ov_touch_set_blocked(busy);
+    ov_touch_set_blocked(false);
     touch_poll_hw();
     OvTouchOut o;
     ov_touch_take(&o);
-    if (busy) return;
+    if (busy) {
+        *kdown |= touch_keys_to_pad(o.keys & (OV_KEY_Y | OV_KEY_L3));
+        return;
+    }
 
     *kdown |= touch_keys_to_pad(o.keys);
 
@@ -1228,6 +1413,41 @@ static void touch_apply(V2State *v, u64 *kdown, u64 *kheld) {
     }
 }
 
+
+/* Keep Switch 2 awake while OunceVault is running (especially during long USB-C streams). */
+extern void app_log(const char *fmt, ...);
+static bool g_antisleep_active = false;
+static bool g_antisleep_auto_ok = false;
+static bool g_antisleep_media_ok = false;
+static bool g_antisleep_idle_ok = false;
+
+static void ov_antisleep_restore(void) {
+    if (!g_antisleep_active) return;
+    g_antisleep_active = false;
+    if (g_antisleep_auto_ok)  appletSetAutoSleepDisabled(false);
+    if (g_antisleep_media_ok) appletSetMediaPlaybackState(false);
+    if (g_antisleep_idle_ok)  appletSetIdleTimeDetectionExtension(AppletIdleTimeDetectionExtension_None);
+    g_antisleep_auto_ok = false;
+    g_antisleep_media_ok = false;
+    g_antisleep_idle_ok = false;
+}
+
+static void ov_antisleep_enable(void) {
+    if (g_antisleep_active) return;
+    Result rc_auto  = appletSetAutoSleepDisabled(true);
+    Result rc_media = appletSetMediaPlaybackState(true);
+    Result rc_idle  = appletSetIdleTimeDetectionExtension(AppletIdleTimeDetectionExtension_Extended);
+    g_antisleep_auto_ok  = R_SUCCEEDED(rc_auto);
+    g_antisleep_media_ok = R_SUCCEEDED(rc_media);
+    g_antisleep_idle_ok  = R_SUCCEEDED(rc_idle);
+    g_antisleep_active = true;
+    atexit(ov_antisleep_restore);
+    app_log("Auto-sleep lock: auto=%s(0x%X) media=%s(0x%X) idle=%s(0x%X)",
+            g_antisleep_auto_ok ? "ok" : "skip", (unsigned)rc_auto,
+            g_antisleep_media_ok ? "ok" : "skip", (unsigned)rc_media,
+            g_antisleep_idle_ok ? "ok" : "skip", (unsigned)rc_idle);
+}
+
 int main(int argc, char *argv[]) {
     ov_protect_capture_running_nro(argc, argv);
 
@@ -1240,6 +1460,7 @@ int main(int argc, char *argv[]) {
     if (!ov_gfx_init()) { framebufferClose(&fb); return 0; }
     ov_theme_load();
     ov_audio_start();
+    ov_antisleep_enable();
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -1270,6 +1491,10 @@ int main(int argc, char *argv[]) {
     ov_nup_scan(&v.nup, v.fs.user_info.mounted);
     ov_apps_scan(&v.apps, v.fs.user_info.mounted);
     v.nextload_supported = envHasNextLoad();
+    v.theme_sel = ov_theme_get();
+    v.layout_sel = (int)ov_layout_get();
+    ov_arcade_init(&v.arcade);
+    ov_arcade_scores_load(&v.arcade);
     v.tab = V2_TAB_USB;
     usb_start(&v);
 
@@ -1281,12 +1506,25 @@ int main(int argc, char *argv[]) {
         padUpdate(&pad);
         u64 kdown = padGetButtonsDown(&pad);
         u64 kheld = padGetButtons(&pad);
+
+        if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
+
+        if (v.arcade_open) {
+            theme_hotkey(kdown);
+            music_hotkey(kdown);
+            arcade_update_progress(&v);
+            if (!arcade_poll_and_step(&v, &pad, kdown, kheld)) {
+                v.arcade_open = false;
+                ov_touch_reset();
+            }
+            render_frame();
+            continue;
+        }
+
         touch_apply(&v, &kdown, &kheld);
 
         theme_hotkey(kdown);
         music_hotkey(kdown);
-
-        if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
 
         {
             static unsigned seen_keys_generation;
@@ -1781,9 +2019,11 @@ int main(int argc, char *argv[]) {
         // ---- per-tab actions ----
         if (v.tab == V2_TAB_USB) {
             if ((kdown & HidNpadButton_X) && !v.usb_running) usb_start(&v);
-            else if (kdown & HidNpadButton_Y) {
-                if (v.usb_running && ov_mtp_is_stream_busy()) {
-                    show_toast(&v, "Wait until the USB transfer finishes", ov_rgb(0xD9, 0xB4, 0x5A));
+            else if (kdown & HidNpadButton_StickL) {
+                arcade_open_overlay(&v);
+            } else if (kdown & HidNpadButton_Y) {
+                if (v.usb_running && (ov_mtp_is_stream_busy() || v.fs.mtp.transferring || v.fs.mtp.stream_finalizing)) {
+                    arcade_open_overlay(&v);
                 } else if (v.usb_root_user_on) {
                     v.usb_root_user_on = false;
                     ov_mtp_set_root_user_enabled(false);
@@ -1965,6 +2205,57 @@ int main(int argc, char *argv[]) {
         } else if (v.tab == V2_TAB_FILES) {
             files_action(&v, kdown);
             clamp_list(v.fs.entry_count, &v.fs.selected, &v.fs.scroll_offset, 8);
+        } else if (v.tab == V2_TAB_THEMES) {
+            if (kdown & HidNpadButton_StickL) {
+                arcade_open_overlay(&v);
+            }
+            if (kdown & (HidNpadButton_X | HidNpadButton_ZL | HidNpadButton_ZR)) {
+                v.theme_focus_sec = 1 - v.theme_focus_sec;
+            }
+            if (v.theme_focus_sec == 0) {
+                int old_sel = v.theme_sel;
+                int cnt = ov_theme_count();
+                int col = v.theme_sel % 3;
+                int row = v.theme_sel / 3;
+                if (kdown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
+                    if (col > 0) v.theme_sel--;
+                } else if (kdown & (HidNpadButton_Right | HidNpadButton_StickLRight)) {
+                    if (col < 2 && v.theme_sel + 1 < cnt) v.theme_sel++;
+                    else v.theme_focus_sec = 1;
+                } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                    if (row > 0) v.theme_sel -= 3;
+                } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                    if (v.theme_sel + 3 < cnt) v.theme_sel += 3;
+                }
+                if (v.theme_sel != old_sel || (kdown & HidNpadButton_A)) {
+                    ov_theme_set(v.theme_sel);
+                    ov_ui_settings_save();
+                    if (kdown & HidNpadButton_A) {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "Theme saved: %s", ov_theme_name(v.theme_sel));
+                        show_toast(&v, msg, ov_rgb(0x7A, 0xC2, 0x83));
+                    }
+                }
+            } else {
+                int old_ly = v.layout_sel;
+                int lcnt = ov_layout_count();
+                if (kdown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
+                    v.theme_focus_sec = 0;
+                } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                    if (v.layout_sel > 0) v.layout_sel--;
+                } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                    if (v.layout_sel + 1 < lcnt) v.layout_sel++;
+                }
+                if (v.layout_sel != old_ly || (kdown & HidNpadButton_A)) {
+                    ov_layout_set((OvUiLayout)v.layout_sel);
+                    ov_ui_settings_save();
+                    if (kdown & HidNpadButton_A) {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "Layout saved: %s", ov_layout_name(v.layout_sel));
+                        show_toast(&v, msg, ov_rgb(0x6F, 0xA8, 0x9B));
+                    }
+                }
+            }
         } else if (v.tab == V2_TAB_LOG) {
             if (kdown & HidNpadButton_X) {
                 char spath[220] = "", smsg[260] = "";
@@ -1985,6 +2276,7 @@ int main(int argc, char *argv[]) {
     ov_icons_shutdown();
     ov_nup_exit();
     ov_fs_exit(&v.fs);
+    ov_antisleep_restore();
     ov_audio_stop();
     ov_gfx_shutdown();
     framebufferClose(&fb);

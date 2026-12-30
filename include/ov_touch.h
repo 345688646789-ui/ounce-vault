@@ -48,6 +48,8 @@ typedef enum {
     OV_LIST_SAVE_FOUND,
     OV_LIST_COVER,
     OV_LIST_MOD_PICK,
+    OV_LIST_THEMES,
+    OV_LIST_LAYOUTS,
 } OvTouchList;
 
 // Abstract keys (independent of libnx so the gesture engine is host-testable).
@@ -64,6 +66,7 @@ enum {
     OV_KEY_MINUS = 1u << 9,
     OV_KEY_LEFT  = 1u << 10,  // D-pad Left (Files: cancel move)
     OV_KEY_RIGHT = 1u << 11,  // D-pad Right (Files: move / move here)
+    OV_KEY_L3    = 1u << 12,  // Left Stick press (Arcade launch)
 };
 
 typedef struct {

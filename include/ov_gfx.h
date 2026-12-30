@@ -58,11 +58,40 @@ void ov_blit_rgba_rrect(OvCanvas *c, int dx, int dy, int dw, int dh, float r, co
 void ov_draw_damask_bg(OvCanvas *c);
 
 // UI themes (0 = Forest Damask default, 1 = Crimson Velvet, 2 = Midnight Obsidian, 3 = Cyber Neon,
-// 4 = Sakura Rose, 5 = Kitty Peach, 6 = Lavender Kitty). Kitty themes use the ov_bg_kitty.h wallpaper tile.
+// 4 = Sakura Rose, 5 = Kitty Peach, 6 = Lavender Kitty, 7 = Cobalt Damask [PlayStation],
+// 8 = Emerald Velvet [Xbox]). Kitty themes use ov_bg_kitty.h; others use ov_bg_damask.h.
 // Colours authored in the Forest palette are remapped to the active theme by the draw primitives.
+typedef struct {
+    uint32_t bg;
+    uint32_t card;
+    uint32_t accent;
+    uint32_t highlight;
+    uint32_t text;
+} OvThemeSwatches;
+
+typedef enum {
+    OV_LAYOUT_CLASSIC = 0,
+    OV_LAYOUT_CARDS   = 1,
+    OV_LAYOUT_RAIL    = 2,
+    OV_LAYOUT_DOCK    = 3,
+    OV_LAYOUT_COUNT   = 4,
+} OvUiLayout;
+
 int  ov_theme_count(void);
 int  ov_theme_get(void);
 const char *ov_theme_name(int idx);
+const char *ov_theme_tag(int idx);
+void ov_theme_swatches(int idx, OvThemeSwatches *out);
 void ov_theme_set(int idx);
-void ov_theme_load(void);   // reads sdmc:/switch/ouncevault/theme.cfg, defaults to theme 0
-bool ov_theme_save(void);   // writes sdmc:/switch/ouncevault/theme.cfg
+void ov_theme_set_remap(bool on);
+
+int  ov_layout_count(void);
+OvUiLayout ov_layout_get(void);
+const char *ov_layout_name(int idx);
+const char *ov_layout_desc(int idx);
+void ov_layout_set(OvUiLayout layout);
+
+void ov_ui_settings_load(void);  // reads sdmc:/switch/ouncevault/ui_settings.cfg (fallback user:/project_spider/ui_settings.cfg, legacy theme.cfg)
+bool ov_ui_settings_save(void);  // writes sdmc:/switch/ouncevault/ui_settings.cfg (fallback user:/project_spider/ui_settings.cfg)
+void ov_theme_load(void);        // alias for ov_ui_settings_load()
+bool ov_theme_save(void);        // alias for ov_ui_settings_save()

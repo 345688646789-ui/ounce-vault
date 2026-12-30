@@ -36,10 +36,11 @@ static GlyphEntry g_cache[GLYPH_CACHE_SIZE];
 // theme (matching RGB only, preserving alpha). Theme 0 is the identity map,
 // so the default look is pixel-identical to the original.
 // =========================================================================
-#define OV_THEME_COUNT 7
+#define OV_THEME_COUNT 9
 
 typedef struct {
     const char *name;
+    const char *tag;
     uint8_t bg_base[3];   // damask shadow tint / kitty wallpaper base
     float   bg_gain[3];   // per-channel pattern contrast gain
     uint8_t fallback_top[3], fallback_bot[3];
@@ -49,13 +50,15 @@ typedef struct {
 } OvThemeDef;
 
 static const OvThemeDef g_themes[OV_THEME_COUNT] = {
-    { "Forest Damask",    { 0x16, 0x21, 0x18 }, { 1.00f, 1.00f, 1.00f }, { 0x17, 0x22, 0x19 }, { 0x1E, 0x2C, 0x20 } , 0, { 0, 0, 0 }, 0.0f },
-    { "Crimson Velvet",   { 0x24, 0x0F, 0x16 }, { 0.95f, 0.62f, 0.62f }, { 0x22, 0x10, 0x17 }, { 0x2C, 0x16, 0x1E } , 0, { 0, 0, 0 }, 0.0f },
-    { "Midnight Obsidian",{ 0x12, 0x14, 0x18 }, { 0.75f, 0.82f, 0.95f }, { 0x16, 0x1A, 0x20 }, { 0x1E, 0x24, 0x2C } , 0, { 0, 0, 0 }, 0.0f },
-    { "Cyber Neon",       { 0x12, 0x0C, 0x24 }, { 0.70f, 0.62f, 1.05f }, { 0x18, 0x12, 0x2C }, { 0x22, 0x1A, 0x38 }, 0, { 0, 0, 0 }, 0.0f },
-    { "Sakura Rose",      { 0x2A, 0x14, 0x1F }, { 0.95f, 0.58f, 0.74f }, { 0x28, 0x14, 0x1E }, { 0x34, 0x1B, 0x27 }, 0, { 0, 0, 0 }, 0.0f },
-    { "Kitty Peach",      { 0x2C, 0x1D, 0x19 }, { 1.00f, 1.00f, 1.00f }, { 0x2A, 0x1C, 0x18 }, { 0x36, 0x25, 0x20 }, 1, { 0xFF, 0xCF, 0xB4 }, 0.34f },
-    { "Lavender Kitty",   { 0x21, 0x17, 0x33 }, { 1.00f, 1.00f, 1.00f }, { 0x20, 0x16, 0x31 }, { 0x2A, 0x1E, 0x3E }, 1, { 0xE2, 0xCC, 0xFF }, 0.34f },
+    { "Forest Damask",     "Heritage",    { 0x16, 0x21, 0x18 }, { 1.00f, 1.00f, 1.00f }, { 0x17, 0x22, 0x19 }, { 0x1E, 0x2C, 0x20 }, 0, { 0, 0, 0 }, 0.0f },
+    { "Crimson Velvet",    "Velvet",      { 0x24, 0x0F, 0x16 }, { 0.95f, 0.62f, 0.62f }, { 0x22, 0x10, 0x17 }, { 0x2C, 0x16, 0x1E }, 0, { 0, 0, 0 }, 0.0f },
+    { "Midnight Obsidian", "Obsidian",    { 0x12, 0x14, 0x18 }, { 0.75f, 0.82f, 0.95f }, { 0x16, 0x1A, 0x20 }, { 0x1E, 0x24, 0x2C }, 0, { 0, 0, 0 }, 0.0f },
+    { "Cyber Neon",        "Neon",        { 0x12, 0x0C, 0x24 }, { 0.70f, 0.62f, 1.05f }, { 0x18, 0x12, 0x2C }, { 0x22, 0x1A, 0x38 }, 0, { 0, 0, 0 }, 0.0f },
+    { "Sakura Rose",       "Blossom",     { 0x2A, 0x14, 0x1F }, { 0.95f, 0.58f, 0.74f }, { 0x28, 0x14, 0x1E }, { 0x34, 0x1B, 0x27 }, 0, { 0, 0, 0 }, 0.0f },
+    { "Kitty Peach",       "Kitty",       { 0x2C, 0x1D, 0x19 }, { 1.00f, 1.00f, 1.00f }, { 0x2A, 0x1C, 0x18 }, { 0x36, 0x25, 0x20 }, 1, { 0xFF, 0xCF, 0xB4 }, 0.34f },
+    { "Lavender Kitty",    "Kitty",       { 0x21, 0x17, 0x33 }, { 1.00f, 1.00f, 1.00f }, { 0x20, 0x16, 0x31 }, { 0x2A, 0x1E, 0x3E }, 1, { 0xE2, 0xCC, 0xFF }, 0.34f },
+    { "Cobalt Damask",     "PlayStation", { 0x0B, 0x16, 0x2E }, { 0.56f, 0.78f, 1.18f }, { 0x0D, 0x1A, 0x36 }, { 0x13, 0x25, 0x4A }, 0, { 0, 0, 0 }, 0.0f },
+    { "Emerald Velvet",    "Xbox",        { 0x0B, 0x1A, 0x11 }, { 0.55f, 1.12f, 0.65f }, { 0x0D, 0x1D, 0x13 }, { 0x14, 0x2B, 0x1D }, 0, { 0, 0, 0 }, 0.0f },
 };
 
 // src RGB (0xRRGGBB) -> destination RGB per theme (index 0 unused = identity)
@@ -66,56 +69,108 @@ typedef struct {
 
 static const OvThemeMapEntry g_theme_map[] = {
     // surfaces
-    { 0x121C15, { 0, 0x1A0B10, 0x0C0E12, 0x0B0716, 0x1E0E16, 0x201410, 0x160F24 } }, // footer, progress tracks
-    { 0x141E16, { 0, 0x1E1016, 0x14181E, 0x160F28, 0x26131C, 0x281A15, 0x1C1430 } }, // log inset, icon details
-    { 0x172219, { 0, 0x221017, 0x161A20, 0x18122C, 0x2E1722, 0x2E1E19, 0x221836 } }, // dark surfaces, toast
-    { 0x1E2C20, { 0, 0x2C161E, 0x1E242C, 0x221A38, 0x3C1E2C, 0x3C2822, 0x2E2246 } }, // cards
-    { 0x263728, { 0, 0x3A1E28, 0x28303A, 0x2E2448, 0x4C2838, 0x4C342C, 0x3C2E5A } }, // button chips
-    { 0x2A3E2C, { 0, 0x4A2430, 0x2C3848, 0x3A2A62, 0x5E3246, 0x5E4034, 0x4A3A6E } }, // selected row
-    { 0x2C402E, { 0, 0x4E2834, 0x303C4C, 0x3E2C68, 0x623446, 0x624436, 0x4E3C72 } }, // selected row
-    { 0x2E402E, { 0, 0x4C2632, 0x2E3A4A, 0x3C2A66, 0x603446, 0x604234, 0x4C3A70 } }, // selected row
-    { 0x3A3222, { 0, 0x4A3420, 0x3A3424, 0x3A2A28, 0x5A3430, 0x5A3C28, 0x4A3450 } }, // selected warning row
-    { 0x0C140E, { 0, 0x12080C, 0x080A0E, 0x080614, 0x160A10, 0x160E0C, 0x0E0A1A } }, // modal dim overlay
-    { 0x102A43, { 0, 0x3A1822, 0x1A2836, 0x241848, 0x4A2234, 0x4A2E26, 0x34265A } }, // vault icon plate
+    { 0x121C15, { 0, 0x1A0B10, 0x0C0E12, 0x0B0716, 0x1E0E16, 0x201410, 0x160F24, 0x081022, 0x08120C } }, // footer, progress tracks
+    { 0x141E16, { 0, 0x1E1016, 0x14181E, 0x160F28, 0x26131C, 0x281A15, 0x1C1430, 0x0C162C, 0x0C1710 } }, // log inset, icon details
+    { 0x172219, { 0, 0x221017, 0x161A20, 0x18122C, 0x2E1722, 0x2E1E19, 0x221836, 0x0F1C36, 0x0F1D14 } }, // dark surfaces, toast
+    { 0x1E2C20, { 0, 0x2C161E, 0x1E242C, 0x221A38, 0x3C1E2C, 0x3C2822, 0x2E2246, 0x142546, 0x15271C } }, // cards
+    { 0x263728, { 0, 0x3A1E28, 0x28303A, 0x2E2448, 0x4C2838, 0x4C342C, 0x3C2E5A, 0x1C325C, 0x1D3626 } }, // button chips
+    { 0x2A3E2C, { 0, 0x4A2430, 0x2C3848, 0x3A2A62, 0x5E3246, 0x5E4034, 0x4A3A6E, 0x203C6E, 0x1F442B } }, // selected row
+    { 0x2C402E, { 0, 0x4E2834, 0x303C4C, 0x3E2C68, 0x623446, 0x624436, 0x4E3C72, 0x244278, 0x234B30 } }, // selected row
+    { 0x2E402E, { 0, 0x4C2632, 0x2E3A4A, 0x3C2A66, 0x603446, 0x604234, 0x4C3A70, 0x224074, 0x21482E } }, // selected row
+    { 0x3A3222, { 0, 0x4A3420, 0x3A3424, 0x3A2A28, 0x5A3430, 0x5A3C28, 0x4A3450, 0x363428, 0x38321E } }, // selected warning row
+    { 0x0C140E, { 0, 0x12080C, 0x080A0E, 0x080614, 0x160A10, 0x160E0C, 0x0E0A1A, 0x060B18, 0x060D08 } }, // modal dim overlay
+    { 0x102A43, { 0, 0x3A1822, 0x1A2836, 0x241848, 0x4A2234, 0x4A2E26, 0x34265A, 0x122A54, 0x12321E } }, // vault icon plate
     // borders
-    { 0x3D523F, { 0, 0x6B3E4A, 0x3E4A5A, 0x4C3C74, 0x7E4A5E, 0x7A564A, 0x5E4C84 } },
-    { 0x546A4D, { 0, 0x8A5A62, 0x5A6A7C, 0x6A58A0, 0xA4667C, 0xA07464, 0x8470AE } },
-    { 0x5E7360, { 0, 0x8A6A70, 0x6A7684, 0x7A6E9A, 0xA8788A, 0xA48478, 0x8E80AE } },
+    { 0x3D523F, { 0, 0x6B3E4A, 0x3E4A5A, 0x4C3C74, 0x7E4A5E, 0x7A564A, 0x5E4C84, 0x2D4B7A, 0x2A5238 } },
+    { 0x546A4D, { 0, 0x8A5A62, 0x5A6A7C, 0x6A58A0, 0xA4667C, 0xA07464, 0x8470AE, 0x426AA2, 0x3B734E } },
+    { 0x5E7360, { 0, 0x8A6A70, 0x6A7684, 0x7A6E9A, 0xA8788A, 0xA48478, 0x8E80AE, 0x527AB0, 0x4C805E } },
     // accents
-    { 0x6E8F63, { 0, 0xC4A46A, 0x7EB4D0, 0x3AD8F0, 0xE88AA6, 0xF0A888, 0xB79AF0 } }, // tab fill, glow
-    { 0x6FA89B, { 0, 0xE0C48A, 0x9AD8F2, 0x3DF0FF, 0xF4A8BC, 0xF6BE9E, 0xCBB2F6 } }, // slate-teal accent
-    { 0x85A876, { 0, 0xD8B878, 0xA8C8DC, 0x5CE1FF, 0xF2A0B6, 0xF4B494, 0xC4A8F2 } }, // selection border / bars
-    { 0xC8B57A, { 0, 0xE6D0A0, 0xD8E2EC, 0xFF4FD8, 0xF8CCD8, 0xFBE0CC, 0xF4C4E4 } }, // antique brass -> champagne / platinum / magenta
-    { 0x38BDF8, { 0, 0xE4C98A, 0x8ED4F0, 0x3DF0FF, 0xF2AEC0, 0xF6C4A8, 0xCDB6F6 } }, // legacy hover border
+    { 0x6E8F63, { 0, 0xC4A46A, 0x7EB4D0, 0x3AD8F0, 0xE88AA6, 0xF0A888, 0xB79AF0, 0x2E7CF6, 0x22A846 } }, // tab fill, glow
+    { 0x6FA89B, { 0, 0xE0C48A, 0x9AD8F2, 0x3DF0FF, 0xF4A8BC, 0xF6BE9E, 0xCBB2F6, 0x4DC4FF, 0x3CE068 } }, // slate-teal accent
+    { 0x85A876, { 0, 0xD8B878, 0xA8C8DC, 0x5CE1FF, 0xF2A0B6, 0xF4B494, 0xC4A8F2, 0x5AA8FF, 0x4CEB78 } }, // selection border / bars
+    { 0xC8B57A, { 0, 0xE6D0A0, 0xD8E2EC, 0xFF4FD8, 0xF8CCD8, 0xFBE0CC, 0xF4C4E4, 0xD8E6F8, 0xC8F0D2 } }, // antique brass -> champagne / silver / mint
+    { 0x38BDF8, { 0, 0xE4C98A, 0x8ED4F0, 0x3DF0FF, 0xF2AEC0, 0xF6C4A8, 0xCDB6F6, 0x60C8FF, 0x52F080 } }, // legacy hover border
     // status
-    { 0x7AC283, { 0, 0xE8C98A, 0x8FE3C0, 0x5CFFB0, 0xF4B8C8, 0xC8E6B4, 0xB4E8CC } }, // success
-    { 0xD9B45A, { 0, 0xF0C878, 0xE8C878, 0xFFC857, 0xF6D2A0, 0xF6D29A, 0xF2D49E } }, // warning gold
-    { 0xD96B6B, { 0, 0xFF8A8A, 0xFF7A8A, 0xFF5C9A, 0xFF9AAA, 0xFF9A8E, 0xFF9AB8 } }, // error
+    { 0x7AC283, { 0, 0xE8C98A, 0x8FE3C0, 0x5CFFB0, 0xF4B8C8, 0xC8E6B4, 0xB4E8CC, 0x6CE6B8, 0x5CF288 } }, // success
+    { 0xD9B45A, { 0, 0xF0C878, 0xE8C878, 0xFFC857, 0xF6D2A0, 0xF6D29A, 0xF2D49E, 0xF2CA6E, 0xF0CA62 } }, // warning gold
+    { 0xD96B6B, { 0, 0xFF8A8A, 0xFF7A8A, 0xFF5C9A, 0xFF9AAA, 0xFF9A8E, 0xFF9AB8, 0xFF788A, 0xFF7878 } }, // error
     // text
-    { 0xF1F3E8, { 0, 0xF8F0E0, 0xF4F7FB, 0xF6F2FF, 0xFFF4F0, 0xFFF6EE, 0xF8F3FF } }, // primary
-    { 0xB7C6B0, { 0, 0xE4D2BE, 0xD0D8E2, 0xD4CCF0, 0xF0D2D8, 0xF0D8CA, 0xDCD0F2 } }, // secondary
-    { 0x7E917A, { 0, 0xB89890, 0x93A1B0, 0x9C90C8, 0xD2AAB4, 0xD0AEA0, 0xB4A6D4 } }, // muted
+    { 0xF1F3E8, { 0, 0xF8F0E0, 0xF4F7FB, 0xF6F2FF, 0xFFF4F0, 0xFFF6EE, 0xF8F3FF, 0xF2F7FF, 0xF2FBF4 } }, // primary
+    { 0xB7C6B0, { 0, 0xE4D2BE, 0xD0D8E2, 0xD4CCF0, 0xF0D2D8, 0xF0D8CA, 0xDCD0F2, 0xC6D8F2, 0xC4DEC9 } }, // secondary
+    { 0x7E917A, { 0, 0xB89890, 0x93A1B0, 0x9C90C8, 0xD2AAB4, 0xD0AEA0, 0xB4A6D4, 0x85A0C8, 0x82A68A } }, // muted
 };
 
 static int g_theme = 0;
+static bool g_theme_remap = true;
+static OvUiLayout g_layout = OV_LAYOUT_CLASSIC;
 
-static uint32_t ov_theme_map(uint32_t color) {
-    if (g_theme == 0) return color;
+static uint32_t ov_theme_map_for(uint32_t color, int theme) {
+    if (theme <= 0 || theme >= OV_THEME_COUNT) return color;
     uint32_t rgb = ((color & 0xFFu) << 16) | (color & 0xFF00u) | ((color >> 16) & 0xFFu);
     for (size_t i = 0; i < sizeof(g_theme_map) / sizeof(g_theme_map[0]); i++) {
         if (g_theme_map[i].src == rgb) {
-            uint32_t d = g_theme_map[i].dst[g_theme];
+            uint32_t d = g_theme_map[i].dst[theme];
             return (color & 0xFF000000u) | ((d >> 16) & 0xFFu) | (d & 0xFF00u) | ((d & 0xFFu) << 16);
         }
     }
     return color;
 }
 
+static uint32_t ov_theme_map(uint32_t color) {
+    if (!g_theme_remap || g_theme == 0) return color;
+    return ov_theme_map_for(color, g_theme);
+}
+
+void ov_theme_set_remap(bool on) { g_theme_remap = on; }
 int ov_theme_count(void) { return OV_THEME_COUNT; }
 int ov_theme_get(void) { return g_theme; }
 const char *ov_theme_name(int idx) {
     if (idx < 0 || idx >= OV_THEME_COUNT) idx = 0;
     return g_themes[idx].name;
+}
+const char *ov_theme_tag(int idx) {
+    if (idx < 0 || idx >= OV_THEME_COUNT) idx = 0;
+    return g_themes[idx].tag;
+}
+void ov_theme_swatches(int idx, OvThemeSwatches *out) {
+    if (!out) return;
+    if (idx < 0 || idx >= OV_THEME_COUNT) idx = 0;
+    const OvThemeDef *t = &g_themes[idx];
+    out->bg        = ov_rgb(t->bg_base[0], t->bg_base[1], t->bg_base[2]);
+    out->card      = ov_theme_map_for(ov_rgb(0x1E, 0x2C, 0x20), idx);
+    out->accent    = ov_theme_map_for(ov_rgb(0x6F, 0xA8, 0x9B), idx);
+    out->highlight = ov_theme_map_for(ov_rgb(0xC8, 0xB5, 0x7A), idx);
+    out->text      = ov_theme_map_for(ov_rgb(0xF1, 0xF3, 0xE8), idx);
+}
+
+static const char * const g_layout_names[OV_LAYOUT_COUNT] = {
+    "Classic",
+    "Console Cards",
+    "Command Rail",
+    "Bottom Dock",
+};
+
+static const char * const g_layout_descs[OV_LAYOUT_COUNT] = {
+    "Top segmented tab bar, classic full-width cards & footer",
+    "Clean pill tabs, elevated cards & right quick-action inspector",
+    "Left vertical tab rail, top status telemetry & 2-col workspace",
+    "Spacious top canvas & floating touchscreen bottom dock",
+};
+
+int ov_layout_count(void) { return OV_LAYOUT_COUNT; }
+OvUiLayout ov_layout_get(void) { return g_layout; }
+const char *ov_layout_name(int idx) {
+    if (idx < 0 || idx >= OV_LAYOUT_COUNT) idx = 0;
+    return g_layout_names[idx];
+}
+const char *ov_layout_desc(int idx) {
+    if (idx < 0 || idx >= OV_LAYOUT_COUNT) idx = 0;
+    return g_layout_descs[idx];
+}
+void ov_layout_set(OvUiLayout layout) {
+    int v = (int)layout;
+    if (v < 0 || v >= OV_LAYOUT_COUNT) v = 0;
+    g_layout = (OvUiLayout)v;
 }
 
 static uint32_t *g_damask = NULL;
@@ -905,35 +960,63 @@ void ov_draw_damask_bg(OvCanvas *c) {
     tile_blit(c, g_damask, g_damask_w, g_damask_h);
 }
 
-// ---------- theme persistence (sdmc:/switch/ouncevault/theme.cfg) ----------
-#define OV_THEME_CFG_DIR  "sdmc:/switch/ouncevault"
-#define OV_THEME_CFG_PATH "sdmc:/switch/ouncevault/theme.cfg"
+// ---------- UI settings persistence (theme + layout) ----------
+#define OV_UI_CFG_SD_DIR    "sdmc:/switch/ouncevault"
+#define OV_UI_CFG_SD_PATH   "sdmc:/switch/ouncevault/ui_settings.cfg"
+#define OV_UI_CFG_USER_DIR  "user:/project_spider"
+#define OV_UI_CFG_USER_PATH "user:/project_spider/ui_settings.cfg"
+#define OV_THEME_LEGACY_CFG "sdmc:/switch/ouncevault/theme.cfg"
 
-void ov_theme_load(void) {
-    int idx = 0;
-    FILE *f = fopen(OV_THEME_CFG_PATH, "rb");
+static int parse_cfg_int(const char *buf, const char *key, int fallback) {
+    const char *p = strstr(buf, key);
+    if (!p) return fallback;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return fallback;
+    return atoi(p);
+}
+
+void ov_ui_settings_load(void) {
+    int th = 0;
+    int ly = (int)OV_LAYOUT_CLASSIC;
+    FILE *f = fopen(OV_UI_CFG_SD_PATH, "rb");
+    if (!f) f = fopen(OV_UI_CFG_USER_PATH, "rb");
+    bool legacy = false;
+    if (!f) {
+        f = fopen(OV_THEME_LEGACY_CFG, "rb");
+        legacy = (f != NULL);
+    }
     if (f) {
-        char buf[64];
+        char buf[160];
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
         buf[n] = 0;
-        const char *p = strstr(buf, "theme=");
-        p = p ? p + 6 : buf;
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-        if (*p >= '0' && *p <= '9') {
-            int v = *p - '0';
-            if (v >= 0 && v < OV_THEME_COUNT) idx = v;
+        int parsed_th = parse_cfg_int(buf, "theme=", -1);
+        if (parsed_th < 0 && legacy) {
+            const char *p = buf;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p >= '0' && *p <= '9') parsed_th = atoi(p);
         }
+        if (parsed_th >= 0 && parsed_th < OV_THEME_COUNT) th = parsed_th;
+        int parsed_ly = parse_cfg_int(buf, "layout=", -1);
+        if (parsed_ly >= 0 && parsed_ly < OV_LAYOUT_COUNT) ly = parsed_ly;
     }
-    ov_theme_set(idx);
+    ov_theme_set(th);
+    ov_layout_set((OvUiLayout)ly);
 }
 
-bool ov_theme_save(void) {
+bool ov_ui_settings_save(void) {
     mkdir("sdmc:/switch", 0777);
-    mkdir(OV_THEME_CFG_DIR, 0777);
-    FILE *f = fopen(OV_THEME_CFG_PATH, "wb");
+    mkdir(OV_UI_CFG_SD_DIR, 0777);
+    FILE *f = fopen(OV_UI_CFG_SD_PATH, "wb");
+    if (!f) {
+        mkdir(OV_UI_CFG_USER_DIR, 0777);
+        f = fopen(OV_UI_CFG_USER_PATH, "wb");
+    }
     if (!f) return false;
-    fprintf(f, "theme=%d\n", g_theme);
-    bool ok = fclose(f) == 0;
-    return ok;
+    fprintf(f, "theme=%d\nlayout=%d\n", g_theme, (int)g_layout);
+    return fclose(f) == 0;
 }
+
+void ov_theme_load(void) { ov_ui_settings_load(); }
+bool ov_theme_save(void) { return ov_ui_settings_save(); }

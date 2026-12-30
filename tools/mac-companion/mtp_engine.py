@@ -71,6 +71,14 @@ RESUME_CHUNK_SIZE = 16 * 1024 * 1024
 
 NUP_TRAILER_FILENAME = ".ov_nup_trailer.bin"
 NUP_TRAILER_MAGIC = b"OVNUPTR1"
+STREAM_PROBE_FILENAME = ".ov_stream_probe.bin"
+STREAM_PROBE_REQ_MAGIC = b"OVPRBREQ"
+STREAM_PROBE_RSP_MAGIC = b"OVPRBRSP"
+STREAM_PROBE_VERSION = 1
+STREAM_PROBE_DONE_NO_PRELOAD = 0
+STREAM_PROBE_NEED_MORE = 1
+STREAM_PROBE_DONE_PRELOAD = 2
+STREAM_PROBE_ERROR = 3
 NUP_TRAILER_THRESHOLD = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_TRAILER_FAILFAST_OFF)
 NUP_TRAILER_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB (matches NUP_STREAM_PRELOAD_MAX_BYTES)
 NUP_TRAILER_MAX_SLICES = 256
@@ -190,6 +198,39 @@ def _pack_ovnuptr1(file_size: int, slices: List[Tuple[int, bytes]]) -> bytes:
         buf += struct.pack("<QQ", s_off, len(s_data))
         buf += s_data
     return bytes(buf)
+
+
+def _pack_probe_request(filename: str, file_size: int, slices: List[Tuple[int, bytes]]) -> bytes:
+    name_bytes = os.path.basename(filename).encode("utf-8", errors="replace")[:255]
+    buf = bytearray()
+    buf += STREAM_PROBE_REQ_MAGIC
+    buf += struct.pack("<IIQII", STREAM_PROBE_VERSION, 0, file_size, len(name_bytes), len(slices))
+    buf += name_bytes
+    for s_off, s_data in slices:
+        buf += struct.pack("<QII", s_off, len(s_data), 0)
+        buf += s_data
+    return bytes(buf)
+
+
+def _unpack_probe_response(data: bytes) -> Tuple[int, str, List[Tuple[int, int]]]:
+    if len(data) < 24 or data[:8] != STREAM_PROBE_RSP_MAGIC:
+        raise MtpError("Некорректный ответ .ov_stream_probe.bin от Switch 2")
+    ver, status, range_count, msg_len = struct.unpack_from("<IIII", data, 8)
+    if ver != STREAM_PROBE_VERSION:
+        raise MtpError(f"Неподдерживаемая версия протокола probe: {ver}")
+    pos = 24
+    if pos + msg_len > len(data):
+        raise MtpError("Обрезанное сообщение в ответе .ov_stream_probe.bin")
+    msg = data[pos:pos + msg_len].decode("utf-8", errors="replace")
+    pos += msg_len
+    if pos + 16 * range_count > len(data):
+        raise MtpError("Обрезанный список диапазонов в ответе .ov_stream_probe.bin")
+    ranges: List[Tuple[int, int]] = []
+    for _ in range(range_count):
+        off, length = struct.unpack_from("<QQ", data, pos)
+        ranges.append((off, length))
+        pos += 16
+    return status, msg, ranges
 
 
 def _merge_slices(raw_slices: List[Tuple[int, bytes]]) -> List[Tuple[int, bytes]]:
@@ -1592,6 +1633,7 @@ class MtpClient:
         total_size: int = 0,
         start_t: float = 0.0,
         session_base: int = 0,
+        response_timeout_ms: int = TRANSFER_TIMEOUT_MS,
     ) -> int:
         """Write length bytes at 64-bit offset via Android SendPartialObject (0x95C2)."""
         with self._lock:
@@ -1652,7 +1694,7 @@ class MtpClient:
             if (total_wire % self.transport.wMaxPacketSize) == 0:
                 self.transport.write(b"", timeout_ms=TRANSFER_TIMEOUT_MS)
 
-            self._read_response(trans_id, timeout_ms=TRANSFER_TIMEOUT_MS)
+            self._read_response(trans_id, timeout_ms=response_timeout_ms)
 
             if progress_cb:
                 now = time.monotonic()
@@ -1862,6 +1904,124 @@ class MtpClient:
         self.delete_object(int(info["resume_handle"]))
         return True
 
+    def negotiate_stream_preload(
+        self,
+        storage_id: int,
+        local_path: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """
+        Ask Switch 2 via .ov_stream_probe.bin which byte ranges it needs preloaded
+        for local_path (supports multi-round negotiation for XCI/HFS0, NSZ/XCZ, and NUP).
+
+        Returns (supported, info):
+          - (False, None): Switch 2 is an older build without .ov_stream_probe.bin -> fall back locally.
+          - (True, None):  Switch 2 confirmed no preload is needed.
+          - (True, dict):  Switch 2 returned final preload ranges, packed into OVNUPTR1.
+        Raises MtpError if Switch 2 explicitly rejects the file (e.g. corrupted/truncated or TOC > 64 MiB).
+        """
+        try:
+            file_size = os.path.getsize(local_path)
+        except OSError:
+            return False, None
+
+        filename = os.path.basename(local_path)
+        probe_slices: List[Tuple[int, bytes]] = []
+        seen_ranges = set()
+
+        with open(local_path, "rb") as f:
+            init_len = min(file_size, 64 * 1024)
+            if init_len > 0:
+                f.seek(0)
+                head = f.read(init_len)
+                if head:
+                    probe_slices.append((0, head))
+                    seen_ranges.add((0, len(head)))
+
+            for round_idx in range(8):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise MtpCancelled("Передача отменена пользователем")
+                req = _pack_probe_request(filename, file_size, probe_slices)
+                try:
+                    handle = self.send_stream(
+                        storage_id=storage_id,
+                        parent_handle=ROOT_PARENT,
+                        filename=STREAM_PROBE_FILENAME,
+                        stream=io.BytesIO(req),
+                        total_size=len(req),
+                        cancel_event=cancel_event,
+                    )
+                except MtpCancelled:
+                    raise
+                except MtpError:
+                    if round_idx == 0:
+                        return False, None
+                    raise
+
+                try:
+                    rsp_bytes = self.get_object_bytes(handle)
+                except MtpError:
+                    if round_idx == 0:
+                        return False, None
+                    raise
+                finally:
+                    try:
+                        self.delete_object(handle)
+                    except Exception:
+                        pass
+
+                if not rsp_bytes or not rsp_bytes.startswith(STREAM_PROBE_RSP_MAGIC):
+                    if round_idx == 0:
+                        return False, None
+                    raise MtpError("Некорректный ответ .ov_stream_probe.bin от Switch 2")
+
+                status, msg, ranges = _unpack_probe_response(rsp_bytes)
+                if status == STREAM_PROBE_DONE_NO_PRELOAD:
+                    return True, None
+                if status == STREAM_PROBE_ERROR:
+                    raise MtpError(msg or f"Switch 2 отклонил файл {filename}")
+                if status == STREAM_PROBE_NEED_MORE:
+                    added = False
+                    for r_off, r_len in ranges:
+                        if r_len <= 0 or r_off >= file_size:
+                            continue
+                        r_len = min(r_len, file_size - r_off)
+                        key = (r_off, r_len)
+                        if key in seen_ranges:
+                            continue
+                        f.seek(r_off)
+                        chunk = f.read(r_len)
+                        if chunk:
+                            probe_slices.append((r_off, chunk))
+                            seen_ranges.add(key)
+                            added = True
+                    if not added:
+                        return False, None
+                    continue
+                if status == STREAM_PROBE_DONE_PRELOAD:
+                    raw_slices: List[Tuple[int, bytes]] = []
+                    for r_off, r_len in ranges:
+                        if r_len <= 0 or r_off >= file_size:
+                            continue
+                        r_len = min(r_len, file_size - r_off)
+                        f.seek(r_off)
+                        data = f.read(r_len)
+                        if len(data) == r_len:
+                            raw_slices.append((r_off, data))
+                    merged = _merge_slices(raw_slices)
+                    if not merged:
+                        return True, None
+                    payload = _pack_ovnuptr1(file_size, merged)
+                    return True, {
+                        "file_size": file_size,
+                        "slice_count": len(merged),
+                        "total_slice_bytes": sum(len(d) for _, d in merged),
+                        "negotiated_by": "switch",
+                        "payload": payload,
+                    }
+                return False, None
+        return False, None
+
     def preseed_nup_trailer(
         self,
         storage_id: int,
@@ -1870,11 +2030,13 @@ class MtpClient:
         threshold: int = NUP_TRAILER_THRESHOLD,
     ) -> Optional[Dict[str, Any]]:
         """
-        If local_path is a trailer-TOC .nup (toc_off > threshold), pre-upload its TOC
-        (and any tail control records) as .ov_nup_trailer.bin on the Direct NUP storage
-        so Switch 2 can parse the TOC at byte 0 and stream in a single forward pass.
+        Determine and pre-upload preload ranges as .ov_nup_trailer.bin on Direct Game Install storage.
+        Prefers Switch-driven negotiation (.ov_stream_probe.bin) and falls back to local Python
+        inspection when connected to an older OunceVault build.
         """
-        info = inspect_sw1_preload(local_path) if is_sw1_stream_name(local_path) else inspect_nup_trailer(local_path, threshold=threshold)
+        supported, info = self.negotiate_stream_preload(storage_id, local_path, cancel_event=cancel_event)
+        if not supported:
+            info = inspect_sw1_preload(local_path) if is_sw1_stream_name(local_path) else inspect_nup_trailer(local_path, threshold=threshold)
         if info is None:
             return None
         payload: bytes = info["payload"]
@@ -1988,6 +2150,8 @@ class MtpClient:
                     if cancel_event is not None and cancel_event.is_set():
                         raise MtpCancelled("Передача отменена пользователем")
                     want = min(chunk_size, total_size - offset)
+                    is_final_chunk = (offset + want) >= total_size
+                    resp_timeout = SEND_OBJECT_RESPONSE_TIMEOUT_MS if is_final_chunk else TRANSFER_TIMEOUT_MS
                     sent = self.send_partial_object(
                         handle=handle,
                         offset=offset,
@@ -2000,6 +2164,7 @@ class MtpClient:
                         total_size=total_size,
                         start_t=start_t,
                         session_base=resumed_from,
+                        response_timeout_ms=resp_timeout,
                     )
                     offset += sent
         except MtpCancelled:

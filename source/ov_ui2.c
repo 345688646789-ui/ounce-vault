@@ -21,7 +21,20 @@
 #define C_SEC       0xFFB0C6B7u /* #B7C6B0 sage-mist */
 #define C_MUTED     0xFF7A917Eu /* #7E917A moss */
 
-static const char *TAB_NAMES[V2_TAB_COUNT] = { "USB (MTP)", "Games", "NAND .nro", "Forwarders", "kaiHEN", "Files", "Log" };
+static const char *TAB_NAMES[V2_TAB_COUNT] = { "USB (MTP)", "Games", "NAND .nro", "Forwarders", "kaiHEN", "Files", "Themes", "Log" };
+
+typedef struct {
+    int x, y, w, h;
+} OvLayoutRect;
+
+static OvLayoutRect get_content_rect(void) {
+    switch (ov_layout_get()) {
+    case OV_LAYOUT_CARDS: return (OvLayoutRect){ 28,  78, 1224, 564 };
+    case OV_LAYOUT_RAIL:  return (OvLayoutRect){ 216, 72, 1048, 584 };
+    case OV_LAYOUT_DOCK:  return (OvLayoutRect){ 24,  54, 1232, 540 };
+    default:              return (OvLayoutRect){ 28,  76, 1224, 566 };
+    }
+}
 
 // Map a drawn button glyph ("A", "B", "ZL/ZR", "A / B", ...) to the key a tap injects.
 static uint32_t touch_key_for_glyph(const char *b) {
@@ -62,57 +75,179 @@ static int pill(OvCanvas *c, int right, int y, const char *label, uint32_t col) 
     return w;
 }
 
-static void header(OvCanvas *c, const V2State *v) {
-    ov_icon_vault(c, 28, 14, 40, C_CYAN, C_EMERALD);
-    ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 13, C_PRI, "OunceVault");
-    ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 81, 39, C_MUTED, "v2.0.0-b1  •  Port made by CATLANTERN with Grok Bot");
-    // Valt's signature line, tucked under the credit in the gap above the content cards (y=76).
-    ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 81, 55, C_PURPLE, "Valt edition • Stay offline, play free.");
-
-    int sx = 470, sy = 14, sw = 780, sh = 42;
-    ov_fill_rrect(c, sx, sy, sw, sh, 12.0f, C_CARD);
-    ov_stroke_rrect(c, sx, sy, sw, sh, 12.0f, 1.0f, C_BORDER);
-    int tw = (sw - 8) / V2_TAB_COUNT;
-    for (int i = 0; i < V2_TAB_COUNT; i++) {
-        int tx = sx + 4 + i * tw;
-        bool act = (int)v->tab == i;
-        if (act) {
-            ov_fill_rrect(c, tx, sy + 4, tw - 2, sh - 8, 9.0f, ov_rgba(0x6E, 0x8F, 0x63, 70));
-            ov_stroke_rrect(c, tx, sy + 4, tw - 2, sh - 8, 9.0f, 1.2f, ov_rgba(0xC8, 0xB5, 0x7A, 190));
-        }
-        ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, tx + (tw - 2) / 2, sy + 14, act ? C_PRI : C_SEC, TAB_NAMES[i]);
-        ov_touch_add(OV_HIT_TAB, tx, sy, tw - 2, sh, i, 0, 0);
-    }
-    // L / R markers
-    ov_draw_text_right(c, OV_FONT_BOLD, 13.0f, sx - 10, sy + 13, C_MUTED, "L ◀");
-}
-
 static void card(OvCanvas *c, int x, int y, int w, int h) {
-    ov_fill_rrect(c, x, y, w, h, 14.0f, C_CARD);
-    ov_stroke_rrect(c, x, y, w, h, 14.0f, 1.0f, C_BORDER);
+    OvUiLayout ly = ov_layout_get();
+    float rad = (ly == OV_LAYOUT_CARDS) ? 16.0f : 14.0f;
+    ov_fill_rrect(c, x, y, w, h, rad, C_CARD);
+    ov_stroke_rrect(c, x, y, w, h, rad, (ly == OV_LAYOUT_CARDS) ? 1.2f : 1.0f, C_BORDER);
+    if (ly == OV_LAYOUT_CARDS && w > 80 && h > 40) {
+        ov_fill_rrect(c, x + 18, y + 1, w - 36, 2, 1.0f, ov_rgba(0x6F, 0xA8, 0x9B, 95));
+    }
 }
 
-static void space_line(OvCanvas *c, int x, int y, const char *label, const StorageInfo *si, bool sd) {
+static void header(OvCanvas *c, const V2State *v) {
+    OvUiLayout ly = ov_layout_get();
+
+    if (ly == OV_LAYOUT_CLASSIC) {
+        ov_icon_vault(c, 28, 14, 40, C_CYAN, C_EMERALD);
+        ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 13, C_PRI, "OunceVault");
+        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 81, 39, C_MUTED, "v2.0.0-b4  •  Port made by CATLANTERN with Grok Bot");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 81, 55, C_PURPLE, "Valt edition • Stay offline, play free.");
+
+        int sx = 446, sy = 14, sw = 806, sh = 42;
+        ov_fill_rrect(c, sx, sy, sw, sh, 12.0f, C_CARD);
+        ov_stroke_rrect(c, sx, sy, sw, sh, 12.0f, 1.0f, C_BORDER);
+        int tw = (sw - 8) / V2_TAB_COUNT;
+        for (int i = 0; i < V2_TAB_COUNT; i++) {
+            int tx = sx + 4 + i * tw;
+            bool act = (int)v->tab == i;
+            if (act) {
+                ov_fill_rrect(c, tx, sy + 4, tw - 2, sh - 8, 9.0f, ov_rgba(0x6E, 0x8F, 0x63, 70));
+                ov_stroke_rrect(c, tx, sy + 4, tw - 2, sh - 8, 9.0f, 1.2f, ov_rgba(0xC8, 0xB5, 0x7A, 190));
+            }
+            ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, tx + (tw - 2) / 2, sy + 14, act ? C_PRI : C_SEC, TAB_NAMES[i]);
+            ov_touch_add(OV_HIT_TAB, tx, sy, tw - 2, sh, i, 0, 0);
+        }
+        ov_draw_text_right(c, OV_FONT_BOLD, 12.5f, sx - 8, sy + 14, C_MUTED, "L");
+        return;
+    }
+
+    if (ly == OV_LAYOUT_CARDS) {
+        // Compact elevated brand pill on left
+        ov_fill_rrect(c, 28, 14, 214, 46, 14.0f, C_CARD);
+        ov_stroke_rrect(c, 28, 14, 214, 46, 14.0f, 1.1f, C_BORDER);
+        ov_icon_vault(c, 38, 21, 32, C_CYAN, C_EMERALD);
+        ov_draw_text(c, OV_FONT_BOLD, 18.5f, 78, 19, C_PRI, "OunceVault");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 79, 41, C_PURPLE, "v2.0.0-b4 • Console Cards");
+
+        // Individual rounded pill tabs
+        int sx = 256, sy = 16, gap = 6;
+        int tw = (1252 - sx - (V2_TAB_COUNT - 1) * gap) / V2_TAB_COUNT;
+        for (int i = 0; i < V2_TAB_COUNT; i++) {
+            int tx = sx + i * (tw + gap);
+            bool act = (int)v->tab == i;
+            ov_fill_rrect(c, tx, sy, tw, 42, 13.0f, act ? ov_rgba(0x6E, 0x8F, 0x63, 85) : C_CARD);
+            ov_stroke_rrect(c, tx, sy, tw, 42, 13.0f, act ? 1.5f : 1.0f,
+                            act ? ov_rgba(0xC8, 0xB5, 0x7A, 210) : C_BORDER);
+            if (act) {
+                ov_fill_rrect(c, tx + 22, sy + 36, tw - 44, 3, 1.5f, C_CYAN);
+            }
+            ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, tx + tw / 2, sy + 13, act ? C_PRI : C_SEC, TAB_NAMES[i]);
+            ov_touch_add(OV_HIT_TAB, tx, sy, tw, 42, i, 0, 0);
+        }
+        return;
+    }
+
+    if (ly == OV_LAYOUT_RAIL) {
+        // Left vertical command rail (x=16, y=16, w=184, h=688)
+        card(c, 16, 16, 184, 688);
+        ov_icon_vault(c, 30, 28, 34, C_CYAN, C_EMERALD);
+        ov_draw_text(c, OV_FONT_BOLD, 18.0f, 72, 27, C_PRI, "OunceVault");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 73, 49, C_PURPLE, "v2.0.0-b4 • Rail");
+        ov_fill_rect(c, 28, 76, 160, 1, C_BORDER);
+
+        for (int i = 0; i < V2_TAB_COUNT; i++) {
+            int ty = 90 + i * 54;
+            bool act = (int)v->tab == i;
+            if (act) {
+                ov_fill_rrect(c, 26, ty, 164, 46, 10.0f, ov_rgba(0x6E, 0x8F, 0x63, 75));
+                ov_stroke_rrect(c, 26, ty, 164, 46, 10.0f, 1.3f, ov_rgba(0xC8, 0xB5, 0x7A, 200));
+                ov_fill_rrect(c, 30, ty + 10, 4, 26, 2.0f, C_CYAN);
+            } else {
+                ov_fill_rrect(c, 26, ty, 164, 46, 10.0f, ov_rgba(255, 255, 255, 5));
+            }
+            ov_draw_text(c, OV_FONT_BOLD, 14.0f, 44, ty + 14, act ? C_PRI : C_SEC, TAB_NAMES[i]);
+            ov_touch_add(OV_HIT_TAB, 24, ty, 168, 46, i, 0, 0);
+        }
+
+        // Bottom rail theme & music status chips
+        ov_fill_rect(c, 28, 540, 160, 1, C_BORDER);
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 30, 552, C_MUTED, "ACTIVE THEME [-]");
+        ov_fill_rrect(c, 26, 570, 164, 34, 9.0f, ov_rgb(0x26, 0x37, 0x28));
+        ov_stroke_rrect(c, 26, 570, 164, 34, 9.0f, 1.0f, C_BORDER);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 12.5f, 36, 579, 144, C_PRI, ov_theme_name(ov_theme_get()));
+        ov_touch_add_key(24, 568, 168, 38, OV_KEY_MINUS);
+
+        char mus[40];
+        snprintf(mus, sizeof(mus), "BGM [R3]: %s", ov_audio_muted() ? "OFF" : "ON");
+        ov_draw_text(c, OV_FONT_BOLD, 12.0f, 30, 618, ov_audio_muted() ? C_MUTED : C_EMERALD, mus);
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 30, 642, C_MUTED, "L / R: Switch Tabs");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 30, 662, C_PURPLE, "CATLANTERN • offline");
+
+        // Top single-line telemetry strip (x=216, y=16, w=1048, h=44)
+        card(c, 216, 16, 1048, 44);
+        int tx = 234;
+        const char *usb_s = v->usb_running ? (v->fs.mtp.session_open ? "USB-C: OPEN" : "USB-C: READY") : "USB-C: IDLE";
+        ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx, 30, v->usb_running ? C_EMERALD : C_MUTED, usb_s);
+        tx += 126;
+        char nf[24], sf[24], st1[64], st2[64];
+        if (v->fs.user_info.mounted) {
+            ov_format_bytes(v->fs.user_info.free_bytes, nf, sizeof(nf));
+            snprintf(st1, sizeof(st1), "NAND: %s free", nf);
+        } else snprintf(st1, sizeof(st1), "NAND: --");
+        ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx, 30, C_CYAN, st1);
+        tx += 172;
+        if (v->fs.sd_info.mounted) {
+            ov_format_bytes(v->fs.sd_info.free_bytes, sf, sizeof(sf));
+            snprintf(st2, sizeof(st2), "SD: %s free", sf);
+        } else snprintf(st2, sizeof(st2), "SD: --");
+        ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx, 30, C_PURPLE, st2);
+        tx += 156;
+        ov_draw_text(c, OV_FONT_BOLD, 13.0f, tx, 30, v->nup.keys_present ? C_EMERALD : C_AMBER,
+                     v->nup.keys_present ? "prod.keys: OK" : "prod.keys: --");
+        ov_draw_text_right(c, OV_FONT_BOLD, 13.5f, 1244, 30, C_PRI, TAB_NAMES[v->tab]);
+        return;
+    }
+
+    // OV_LAYOUT_DOCK: slim top bar (y=0..46)
+    ov_fill_rect(c, 0, 0, OV_SCREEN_W, 46, ov_rgb(0x12, 0x1C, 0x15));
+    ov_fill_rect(c, 0, 45, OV_SCREEN_W, 1, C_BORDER);
+    ov_icon_vault(c, 24, 9, 28, C_CYAN, C_EMERALD);
+    ov_draw_text(c, OV_FONT_BOLD, 18.0f, 62, 13, C_PRI, "OunceVault");
+    ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 178, 17, C_MUTED, "v2.0.0-b4  •  Valt edition");
+    ov_fill_rrect(c, 356, 10, 120, 26, 13.0f, ov_rgba(0x6E, 0x8F, 0x63, 75));
+    ov_stroke_rrect(c, 356, 10, 120, 26, 13.0f, 1.0f, ov_rgba(0xC8, 0xB5, 0x7A, 180));
+    ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, 416, 16, C_PRI, TAB_NAMES[v->tab]);
+
+    char nf[24], sf[24], top_r[160];
+    if (v->fs.user_info.mounted) ov_format_bytes(v->fs.user_info.free_bytes, nf, sizeof(nf));
+    else snprintf(nf, sizeof(nf), "--");
+    if (v->fs.sd_info.mounted) ov_format_bytes(v->fs.sd_info.free_bytes, sf, sizeof(sf));
+    else snprintf(sf, sizeof(sf), "--");
+    snprintf(top_r, sizeof(top_r), "NAND %s  •  SD %s  •  [-] %s  •  BGM %s",
+             nf, sf, ov_theme_name(ov_theme_get()), ov_audio_muted() ? "OFF" : "ON");
+    ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, 1256, 15, C_SEC, top_r);
+    ov_touch_add_key(960, 4, 296, 38, OV_KEY_MINUS);
+}
+
+static void space_line_w(OvCanvas *c, int x, int y, int max_w, const char *label, const StorageInfo *si, bool sd) {
     char f[32], t[32], s[128];
     if (!si->mounted) {
         snprintf(s, sizeof(s), "%s: not mounted (0x%08X)", label, si->mount_error);
-        ov_draw_text(c, OV_FONT_BOLD, 15.0f, x, y, C_ROSE, s);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, x, y, max_w, C_ROSE, s);
         return;
     }
     ov_format_bytes(si->free_bytes, f, sizeof(f));
     ov_format_bytes(si->total_bytes, t, sizeof(t));
     snprintf(s, sizeof(s), "%s: %s free of %s", label, f, t);
-    ov_draw_text(c, OV_FONT_BOLD, 15.0f, x, y, sd ? C_PURPLE : C_CYAN, s);
+    int tw = ov_text_width(OV_FONT_BOLD, 14.5f, s);
+    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 14.5f, x, y, max_w, sd ? C_PURPLE : C_CYAN, s);
     if (si->total_bytes) {
-        int bw = 220;
-        double used = 1.0 - (double)si->free_bytes / (double)si->total_bytes;
-        if (used < 0) used = 0;
-        if (used > 1) used = 1;
-        ov_fill_rrect(c, x + 330, y + 5, bw, 8, 4.0f, ov_rgb(0x17, 0x22, 0x19));
-        int fw = (int)(bw * used);
-        if (fw > 0) ov_fill_rrect(c, x + 330, y + 5, fw, 8, 4.0f, sd ? C_PURPLE : C_CYAN);
+        int bar_x = x + (tw + 18 > 320 ? tw + 18 : 320);
+        if (bar_x + 90 > x + max_w) bar_x = x + tw + 14;
+        int bw = (x + max_w) - bar_x;
+        if (bw > 220) bw = 220;
+        if (bw >= 60) {
+            double used = 1.0 - (double)si->free_bytes / (double)si->total_bytes;
+            if (used < 0) used = 0;
+            if (used > 1) used = 1;
+            ov_fill_rrect(c, bar_x, y + 5, bw, 8, 4.0f, ov_rgb(0x17, 0x22, 0x19));
+            int fw = (int)(bw * used);
+            if (fw > 0) ov_fill_rrect(c, bar_x, y + 5, fw, 8, 4.0f, sd ? C_PURPLE : C_CYAN);
+        }
     }
 }
+
 
 static void progress_bar(OvCanvas *c, int x, int y, int w, int h, double frac, uint32_t col) {
     if (frac < 0) frac = 0;
@@ -126,8 +261,16 @@ static void progress_bar(OvCanvas *c, int x, int y, int w, int h, double frac, u
 // ---------------- USB ----------------
 static void draw_usb(OvCanvas *c, const V2State *v) {
     const OvMtpState *m = &v->fs.mtp;
-    card(c, 28, 76, 1224, 110);
-    ov_icon_usb(c, 52, 98, 60, v->usb_running ? C_EMERALD : C_MUTED);
+    OvLayoutRect cr = get_content_rect();
+    int top_h = (cr.h >= 560) ? 108 : 98;
+    int mid_y = cr.y + top_h + 12;
+    int mid_h = (cr.h >= 560) ? 148 : 138;
+    int bot_y = mid_y + mid_h + 12;
+    int bot_h = (cr.y + cr.h) - bot_y;
+    int hw = (cr.w - 16) / 2;
+
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_icon_usb(c, cr.x + 22, cr.y + (top_h - 56) / 2, 56, v->usb_running ? C_EMERALD : C_MUTED);
     const char *status;
     uint32_t col;
     if (v->usb_failed) { status = "MTP responder failed to start"; col = C_ROSE; }
@@ -138,65 +281,90 @@ static void draw_usb(OvCanvas *c, const V2State *v) {
     else if (m->stream_done_ok && m->status_text[0]) { status = m->status_text; col = C_EMERALD; }
     else if (m->session_open) { status = "Connected to OpenMTP"; col = C_EMERALD; }
     else { status = "MTP Ready — plug USB-C into Mac and open OpenMTP"; col = C_EMERALD; }
-    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 24.0f, 132, 93, 870, col, status);
-    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, 132, 132, C_SEC,
-                 "Native USB MTP responder (VID 057E / PID 201D), same as OunceVault v1.1.0");
-    if (v->usb_running) pill(c, 1228, 92, m->session_open ? "USB SESSION OPEN" : "WAITING FOR USB", m->session_open ? C_EMERALD : C_AMBER);
+    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 22.0f, cr.x + 98, cr.y + 16, cr.w - 310, col, status);
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.5f, cr.x + 98, cr.y + 52, cr.w - 130, C_SEC,
+                 "Native USB MTP responder (VID 057E / PID 201D), direct stream + file transfer");
+    if (v->usb_running) pill(c, cr.x + cr.w - 22, cr.y + 16, m->session_open ? "USB SESSION OPEN" : "WAITING FOR USB", m->session_open ? C_EMERALD : C_AMBER);
+    {
+        int aw = 148, ah = 30;
+        int ax = cr.x + cr.w - 22 - aw;
+        int ay = cr.y + top_h - ah - 12;
+        ov_fill_rrect(c, ax, ay, aw, ah, 15.0f, ov_rgba(0x7A, 0xC2, 0x83, 42));
+        ov_stroke_rrect(c, ax, ay, aw, ah, 15.0f, 1.3f, C_EMERALD);
+        ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, ax + aw / 2, ay + 7, C_EMERALD, "Arcade [L3]");
+        ov_touch_add_key(ax, ay, aw, ah, OV_KEY_L3);
+    }
 
-    card(c, 28, 200, 604, 150);
-    ov_draw_text(c, OV_FONT_BOLD, 19.0f, 52, 216, C_PRI, "1: Project Spider (NAND)");
-    ov_draw_text(c, OV_FONT_REGULAR, 14.5f, 52, 246, C_SEC, "Sandboxed to user:/project_spider/ only");
-    ov_draw_text(c, OV_FONT_BOLD, 15.0f, 52, 276, m->user_exposed && v->usb_running ? C_EMERALD : C_MUTED,
+    card(c, cr.x, mid_y, hw, mid_h);
+    ov_draw_text(c, OV_FONT_BOLD, 18.0f, cr.x + 22, mid_y + 14, C_PRI, "1: Project Spider (NAND)");
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, cr.x + 22, mid_y + 42, hw - 44, C_SEC, "Sandboxed to user:/project_spider/ only");
+    ov_draw_text(c, OV_FONT_BOLD, 14.5f, cr.x + 22, mid_y + 70, m->user_exposed && v->usb_running ? C_EMERALD : C_MUTED,
                  m->user_exposed && v->usb_running ? "Exposed over USB" : "Not exposed");
-    space_line(c, 52, 308, "USER", &v->fs.user_info, false);
+    space_line_w(c, cr.x + 22, mid_y + 100, hw - 44, "USER", &v->fs.user_info, false);
 
-    card(c, 648, 200, 604, 150);
-    ov_draw_text(c, OV_FONT_BOLD, 19.0f, 672, 216, C_PRI, "2: SD Card");
-    ov_draw_text(c, OV_FONT_REGULAR, 14.5f, 672, 246, C_SEC, "sdmc:/ (whole microSD card)");
-    ov_draw_text(c, OV_FONT_BOLD, 15.0f, 672, 276, m->sd_exposed && v->usb_running ? C_EMERALD : C_MUTED,
+    int rx = cr.x + hw + 16;
+    card(c, rx, mid_y, cr.w - hw - 16, mid_h);
+    ov_draw_text(c, OV_FONT_BOLD, 18.0f, rx + 22, mid_y + 14, C_PRI, "2: SD Card");
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, rx + 22, mid_y + 42, hw - 44, C_SEC, "sdmc:/ (whole microSD card)");
+    ov_draw_text(c, OV_FONT_BOLD, 14.5f, rx + 22, mid_y + 70, m->sd_exposed && v->usb_running ? C_EMERALD : C_MUTED,
                  m->sd_exposed && v->usb_running ? "Exposed over USB" : "Not exposed");
-    space_line(c, 672, 308, "SD", &v->fs.sd_info, true);
+    space_line_w(c, rx + 22, mid_y + 100, hw - 44, "SD", &v->fs.sd_info, true);
 
-    card(c, 28, 364, 1224, 270);
-    ov_draw_text(c, OV_FONT_BOLD, 18.0f, 52, 380, C_PRI, "Transfer");
+    card(c, cr.x, bot_y, cr.w, bot_h);
+    ov_draw_text(c, OV_FONT_BOLD, 18.0f, cr.x + 22, bot_y + 14, C_PRI, "Transfer");
     if (m->transferring || m->stream_finalizing || m->file_bytes_done || m->file_bytes_total) {
         char s[320];
         snprintf(s, sizeof(s), "%s  %s", m->op_label, m->active_storage);
-        ov_draw_text(c, OV_FONT_BOLD, 15.0f, 52, 414, m->stream_finalizing ? C_AMBER : C_CYAN, s);
-        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 15.0f, 52, 440, 1160, C_PRI, m->current_file);
+        ov_draw_text(c, OV_FONT_BOLD, 15.0f, cr.x + 22, bot_y + 46, m->stream_finalizing ? C_AMBER : C_CYAN, s);
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 15.0f, cr.x + 22, bot_y + 72, cr.w - 48, C_PRI, m->current_file);
         char a[32], b[32];
         ov_format_bytes(m->file_bytes_done, a, sizeof(a));
         if (m->file_bytes_total > 0) {
             double frac = (double)m->file_bytes_done / (double)m->file_bytes_total;
-            progress_bar(c, 52, 470, 1176, 16, frac, m->stream_finalizing ? C_AMBER : ov_rgb(0x85, 0xA8, 0x76));
+            progress_bar(c, cr.x + 22, bot_y + 102, cr.w - 44, 16, frac, m->stream_finalizing ? C_AMBER : ov_rgb(0x85, 0xA8, 0x76));
             ov_format_bytes(m->file_bytes_total, b, sizeof(b));
             snprintf(s, sizeof(s), "%s / %s   •   %.1f%%   •   %.1f MB/s", a, b, frac * 100.0, m->speed_mbps);
         } else {
-            progress_bar(c, 52, 470, 1176, 16, 1.0, C_CYAN);
+            progress_bar(c, cr.x + 22, bot_y + 102, cr.w - 44, 16, 1.0, C_CYAN);
             snprintf(s, sizeof(s), "%s received   •   %.1f MB/s", a, m->speed_mbps);
         }
-        ov_draw_text(c, OV_FONT_REGULAR, 15.0f, 52, 496, C_SEC, s);
+        ov_draw_text(c, OV_FONT_REGULAR, 15.0f, cr.x + 22, bot_y + 128, C_SEC, s);
     } else {
-        ov_draw_text(c, OV_FONT_REGULAR, 15.0f, 52, 414, C_MUTED, "No transfer yet.");
+        ov_draw_text(c, OV_FONT_REGULAR, 15.0f, cr.x + 22, bot_y + 46, C_MUTED, "No transfer yet.");
     }
     char s[160], tot[32];
     ov_format_bytes(m->session_bytes, tot, sizeof(tot));
     snprintf(s, sizeof(s), "Session: %u files  •  %s", m->files_transferred, tot);
-    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, 52, 530, C_SEC, s);
-    ov_draw_text(c, OV_FONT_REGULAR, 14.0f, 52, 566, C_MUTED,
+    ov_draw_text(c, OV_FONT_REGULAR, 15.0f, cr.x + 22, bot_y + 162, C_SEC, s);
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, cr.x + 22, bot_y + 194, cr.w - 48, C_MUTED,
                  "Leaving this tab or pressing + stops MTP cleanly (files are flushed).");
-    ov_draw_text(c, OV_FONT_REGULAR, 14.0f, 52, 590, C_MUTED,
-                 "Files copied into 1: Project Spider land in user:/project_spider/ — put .nro into apps/ for the NAND Launcher.");
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, cr.x + 22, bot_y + 220, cr.w - 460, C_MUTED,
+                 "Files in 1: Project Spider land in user:/project_spider/ — put .nro in apps/ for NAND Launcher.");
     {
+        bool streaming = v->usb_running && (m->transferring || m->stream_finalizing);
         bool on = v->usb_root_user_on;
-        ov_fill_rrect(c, 700, 548, 520, 36, 8.0f, on ? ov_rgba(0xD9, 0xB4, 0x5A, 55) : ov_rgb(0x26, 0x37, 0x28));
-        ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, 960, 556, on ? C_AMBER : C_SEC,
-                            on ? "Y  Root USER NAND over USB: ON" : "Y  Root USER NAND over USB: OFF");
-        ov_touch_add_key(700, 548, 520, 36, OV_KEY_Y);
-        if (on && m->root_user_exposed && v->usb_running) {
-            ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 700, 590, C_AMBER, "5: Root USER NAND (user:/) exposed");
+        int rw = (cr.w >= 1150) ? 420 : 360;
+        int rx_btn = cr.x + cr.w - 22 - rw;
+        int ry_btn = bot_y + bot_h - 72;
+        if (ry_btn < bot_y + 154) ry_btn = bot_y + 154;
+        if (streaming) {
+            ov_fill_rrect(c, rx_btn, ry_btn, rw, 38, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 62));
+            ov_stroke_rrect(c, rx_btn, ry_btn, rw, 38, 10.0f, 1.6f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 14.5f, rx_btn + rw / 2, ry_btn + 10, C_PRI,
+                                "Play Arcade [Y]  —  5 Mini-Games!");
+            ov_touch_add_key(rx_btn, ry_btn, rw, 38, OV_KEY_Y);
+            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, rx_btn, ry_btn + 42, rw, C_EMERALD,
+                                  "Play while USB-C stream installs at 100% speed");
         } else {
-            ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 700, 590, C_MUTED, "5: Root USER NAND stays hidden until Y");
+            ov_fill_rrect(c, rx_btn, ry_btn, rw, 36, 8.0f, on ? ov_rgba(0xD9, 0xB4, 0x5A, 55) : ov_rgb(0x26, 0x37, 0x28));
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, rx_btn + rw / 2, ry_btn + 9, on ? C_AMBER : C_SEC,
+                                on ? "Y  Root USER NAND over USB: ON" : "Y  Root USER NAND over USB: OFF");
+            ov_touch_add_key(rx_btn, ry_btn, rw, 36, OV_KEY_Y);
+            if (on && m->root_user_exposed && v->usb_running) {
+                ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, rx_btn, ry_btn + 41, rw, C_AMBER, "5: Root USER NAND (user:/) exposed");
+            } else {
+                ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, rx_btn, ry_btn + 41, rw, C_MUTED, "5: Root USER NAND stays hidden until Y");
+            }
         }
     }
 }
@@ -209,15 +377,18 @@ static void list_frame(OvCanvas *c, int x, int y, int w, int h) { card(c, x, y, 
 
 // ---------------- NAND Launcher ----------------
 static void draw_launcher(OvCanvas *c, const V2State *v) {
-    card(c, 28, 76, 1224, 70);
-    ov_draw_text(c, OV_FONT_BOLD, 17.0f, 52, 86, C_PRI, "NAND Launcher   •   " OV_APPS_DIR "/");
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 64;
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_draw_text(c, OV_FONT_BOLD, 17.0f, cr.x + 20, cr.y + 8, C_PRI, "NAND Launcher   •   " OV_APPS_DIR "/");
     char s[200], f[32];
     ov_format_bytes(v->fs.sd_info.free_bytes, f, sizeof(f));
     snprintf(s, sizeof(s), "%d .nro found   •   SD free: %s   •   run slot: " OV_RUN_SLOT, v->apps.count, f);
-    ov_draw_text(c, OV_FONT_REGULAR, 14.0f, 52, 114, C_SEC, s);
-    if (!v->nextload_supported) pill(c, 1228, 96, "NEXT-LOAD NOT SUPPORTED", C_ROSE);
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, cr.x + 20, cr.y + 35, cr.w - 260, C_SEC, s);
+    if (!v->nextload_supported) pill(c, cr.x + cr.w - 22, cr.y + 18, "NEXT-LOAD NOT SUPPORTED", C_ROSE);
 
-    int lx = 28, ly = 160, lw = 760, lh = 474;
+    int dw_calc = (cr.w >= 1150) ? 448 : 346;
+    int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w - dw_calc - 16, lh = cr.h - top_h - 12;
     list_frame(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, ROW_H, OV_LIST_APPS, 0);
     if (!v->apps.user_mounted) {
@@ -239,10 +410,10 @@ static void draw_launcher(OvCanvas *c, const V2State *v) {
         }
         if (a->valid_nro) ov_icon_file(c, lx + 22, ry + 10, 28, C_CYAN, C_SEC);
         else ov_icon_file(c, lx + 22, ry + 10, 28, C_ROSE, C_SEC);
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 16.0f, lx + 62, ry + 5, 480, a->valid_nro ? C_PRI : C_ROSE, a->title);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 16.0f, lx + 62, ry + 5, lw - 180, a->valid_nro ? C_PRI : C_ROSE, a->title);
         char sub[520];
         snprintf(sub, sizeof(sub), "%s%s%s", a->rel, a->author[0] ? "  •  " : "", a->author);
-        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, lx + 62, ry + 27, 520, C_MUTED, sub);
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, lx + 62, ry + 27, lw - 160, C_MUTED, sub);
         char sz[32];
         ov_format_bytes(a->size, sz, sizeof(sz));
         ov_draw_text_right(c, OV_FONT_BOLD, 14.0f, lx + lw - 24, ry + 14, C_SEC, sz);
@@ -253,7 +424,7 @@ static void draw_launcher(OvCanvas *c, const V2State *v) {
         ov_draw_text_right(c, OV_FONT_REGULAR, 12.5f, lx + lw - 16, ly + lh - 20, C_MUTED, s2);
     }
 
-    int dx = 804, dw = 448;
+    int dx = lx + lw + 16, dw = dw_calc;
     card(c, dx, ly, dw, lh);
     ov_draw_text(c, OV_FONT_BOLD, 17.0f, dx + 22, ly + 16, C_PRI, "Selected app");
     if (v->apps.count > 0 && v->app_sel < v->apps.count) {
@@ -284,19 +455,21 @@ static void draw_launcher(OvCanvas *c, const V2State *v) {
 static void draw_nup(OvCanvas *c, const V2State *v) {
     const OvNupState *ns = &v->nup;
     bool has_recovery = (ns->incomplete_count > 0 || ns->journal_pending);
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 62;
 
     // Top status strip card: NAND free space + sig plugin badge + 3-way sub-view toggle
-    card(c, 28, 76, 1224, 66);
-    space_line(c, 48, 88, "Internal NAND", &v->fs.user_info, false);
+    card(c, cr.x, cr.y, cr.w, top_h);
+    int tog_w = (cr.w >= 1150) ? 500 : 412;
+    int tog_x = cr.x + cr.w - 18 - tog_w;
+    int tog_y = cr.y + 12, tog_h = 38;
+    space_line_w(c, cr.x + 20, cr.y + 10, tog_x - cr.x - 32, "Internal NAND", &v->fs.user_info, false);
 
     uint32_t sig_col = C_EMERALD;
     if (ns->sig_status == OV_SIG_NEED_DEPLOY || ns->sig_status == OV_SIG_NEED_RESTART) sig_col = C_AMBER;
     else if (ns->sig_status == OV_SIG_OUTDATED || ns->sig_status == OV_SIG_OLD_HEN) sig_col = C_ROSE;
     else if (ns->sig_status == OV_SIG_UNKNOWN) sig_col = C_MUTED;
-    ov_draw_text(c, OV_FONT_BOLD, 13.5f, 48, 114, sig_col, ns->sig_label[0] ? ns->sig_label : "Checking kaiHEN sig plugin...");
-
-    // Sub-view segmented pill (Dumps / HOME / Incomplete)
-    int tog_x = 720, tog_y = 90, tog_w = 512, tog_h = 38;
+    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.0f, cr.x + 20, cr.y + 36, tog_x - cr.x - 32, sig_col, ns->sig_label[0] ? ns->sig_label : "Checking kaiHEN sig plugin...");
     ov_fill_rrect(c, tog_x, tog_y, tog_w, tog_h, 10.0f, ov_rgb(0x17, 0x22, 0x19));
     ov_stroke_rrect(c, tog_x, tog_y, tog_w, tog_h, 10.0f, 1.0f, C_BORDER);
     int hw = (tog_w - 6) / 3;
@@ -319,9 +492,108 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
         ov_touch_add(OV_HIT_SUBTAB, bx, tog_y, hw - 2, tog_h, k, OV_SUB_GAMES, 0);
     }
 
-    // Main content card
-    int lx = 28, ly = 154, lw = 1224, lh = 488;
+    // Main content card (in Console Cards mode, split with a right-side Quick-Action Inspector!)
+    bool cards_insp = (ov_layout_get() == OV_LAYOUT_CARDS &&
+                       (ns->view_mode == OV_NUP_VIEW_DUMPS || ns->view_mode == OV_NUP_VIEW_HOME));
+    int insp_w = cards_insp ? 276 : 0;
+    int lx = cr.x, ly = cr.y + top_h + 12;
+    int lw = cards_insp ? (cr.w - insp_w - 14) : cr.w;
+    int lh = cr.h - top_h - 12;
+    int nup_step = (lh >= 478) ? 70 : 66;
     card(c, lx, ly, lw, lh);
+
+    if (cards_insp) {
+        int ix = lx + lw + 14;
+        card(c, ix, ly, insp_w, lh);
+        ov_draw_text(c, OV_FONT_BOLD, 14.5f, ix + 18, ly + 15, C_PURPLE, "QUICK INSPECTOR");
+        ov_fill_rect(c, ix + 18, ly + 40, insp_w - 36, 1, C_BORDER);
+        if (ns->view_mode == OV_NUP_VIEW_DUMPS && ns->count > 0 && v->nup_sel >= 0 && v->nup_sel < ns->count) {
+            const OvNupItem *sel_it = &ns->items[v->nup_sel];
+            int iw = 0, ih = 0;
+            const uint32_t *ic = ov_icons_lookup_dump(sel_it->path, &iw, &ih);
+            if (ic) {
+                ov_blit_rgba_rrect(c, ix + 18, ly + 52, 64, 64, 12.0f, ic, iw, ih);
+                ov_stroke_rrect(c, ix + 18, ly + 52, 64, 64, 12.0f, 1.2f, C_CYAN);
+            } else {
+                ov_fill_rrect(c, ix + 18, ly + 52, 64, 64, 12.0f, ov_rgb(0x26, 0x37, 0x28));
+                ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, ix + 50, ly + 76, C_CYAN, sel_it->fmt_label[0] ? sel_it->fmt_label : "DUMP");
+            }
+            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, ix + 92, ly + 56, insp_w - 108, C_PRI, sel_it->name);
+            char sz[32], tid[32];
+            ov_format_bytes(sel_it->size, sz, sizeof(sz));
+            snprintf(tid, sizeof(tid), "%016llX", (unsigned long long)sel_it->title_id);
+            ov_draw_text(c, OV_FONT_REGULAR, 12.5f, ix + 92, ly + 82, C_SEC, sz);
+            ov_draw_text(c, OV_FONT_REGULAR, 11.5f, ix + 92, ly + 101, C_MUTED, tid);
+
+            ov_draw_text(c, OV_FONT_REGULAR, 12.0f, ix + 18, ly + 134, C_MUTED, "SOURCE");
+            ov_draw_text(c, OV_FONT_BOLD, 13.0f, ix + 18, ly + 152, sel_it->on_sd ? C_PURPLE : C_CYAN,
+                         sel_it->on_sd ? "SD Card (sdmc:/)" : "Internal NAND");
+            ov_draw_text(c, OV_FONT_REGULAR, 12.0f, ix + 18, ly + 182, C_MUTED, "STATUS");
+            ov_draw_text(c, OV_FONT_BOLD, 13.0f, ix + 18, ly + 200,
+                         !sel_it->valid ? C_ROSE : (sel_it->keys_missing ? C_AMBER : C_EMERALD),
+                         !sel_it->valid ? "Corrupted / Invalid" : (sel_it->keys_missing ? "Needs prod.keys" : "Ready to Install"));
+
+            int by = ly + 250;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 40, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 45));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 40, 10.0f, 1.3f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 14.0f, ix + insp_w / 2, by + 12, C_PRI, "[A]  Install Game");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 40, OV_KEY_A);
+
+            by += 50;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_BORDER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_CYAN, sel_it->queued ? "[ZR]  Remove from Queue" : "[ZR]  Add to Queue");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_ZR);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_BORDER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_SEC, "[Y]  Rescan Dumps");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_Y);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_BORDER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_AMBER, "[ZL]  Sig Plugin");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_ZL);
+        } else if (ns->view_mode == OV_NUP_VIEW_HOME && ns->home_count > 0 && v->home_sel >= 0 && v->home_sel < ns->home_count) {
+            const OvHomeTitle *ht = &ns->home[v->home_sel];
+            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.5f, ix + 18, ly + 56, insp_w - 36, C_PRI, ht->name);
+            char sz[32], tid[32];
+            ov_format_bytes(ht->bytes, sz, sizeof(sz));
+            snprintf(tid, sizeof(tid), "TID %016llX", (unsigned long long)ht->app_id);
+            ov_draw_text(c, OV_FONT_REGULAR, 12.5f, ix + 18, ly + 86, C_SEC, sz);
+            ov_draw_text(c, OV_FONT_REGULAR, 11.5f, ix + 18, ly + 108, C_MUTED, tid);
+            ov_draw_text(c, OV_FONT_BOLD, 13.0f, ix + 18, ly + 136, ht->on_nand ? C_CYAN : C_PURPLE,
+                         ht->on_nand ? "Location: Internal NAND" : "Location: SD Card");
+
+            int by = ly + 200;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_PRI, "[A]  Repair Title");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_A);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_BORDER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_CYAN, "[B]  Custom Cover");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_B);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_BORDER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_PURPLE, "[ZR]  Save Data");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_ZR);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_ROSE);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_ROSE, "[Y]  Remove Title");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_Y);
+        } else {
+            ov_draw_text_center(c, OV_FONT_REGULAR, 13.5f, ix + insp_w / 2, ly + 180, C_MUTED, "Select an item");
+        }
+    }
 
     if (ns->view_mode == OV_NUP_VIEW_DUMPS) {
         // ---- Game dumps list (NAND user:/project_spider/ + SD card sdmc:/) (.nup / .nsp / .nsz / .xci / .xcz) ----
@@ -369,7 +641,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             int i = v->nup_scroll + r;
             if (i >= ns->count) break;
             const OvNupItem *it = &ns->items[i];
-            int ry = ly + 50 + r * 70;
+            int ry = ly + 48 + r * nup_step;
             bool sel = (i == v->nup_sel);
             ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 62, i, OV_LIST_NUP_DUMPS, 0);
 
@@ -412,7 +684,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             }
 
             // Title + TitleID + Version
-            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, text_x, ry + 9, 560, C_PRI, it->name);
+            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, text_x, ry + 9, lw - 380, C_PRI, it->name);
             char meta[256];
             uint32_t meta_col = C_SEC;
             if (!it->valid) {
@@ -433,7 +705,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
                 snprintf(meta, sizeof(meta), "%s%s%s",
                          src_path, it->note[0] ? "  •  " : "", it->note);
             }
-            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, text_x, ry + 36, 620, meta_col, meta);
+            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, text_x, ry + 36, lw - 340, meta_col, meta);
 
             // Status pills (middle-right, spaced dynamically by rendered width)
             int px = lx + lw - 210;
@@ -499,7 +771,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             int i = v->home_scroll + r;
             if (i >= ns->home_count) break;
             const OvHomeTitle *ht = &ns->home[i];
-            int ry = ly + 50 + r * 70;
+            int ry = ly + 48 + r * nup_step;
             bool sel = (i == v->home_sel);
             ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 62, i, OV_LIST_HOME, 0);
 
@@ -525,7 +797,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
                 ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, lx + 60, ry + 23, bc, ht->on_nand ? "NAND" : "SD");
             }
 
-            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, text_x, ry + 9, 640, C_PRI, ht->name);
+            ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, text_x, ry + 9, lw - 340, C_PRI, ht->name);
             char meta[220];
             if (ht->dlc > 0 && ht->complete) {
                 snprintf(meta, sizeof(meta), "%016llX  •  %s  •  %d DLC  •  HOME record OK",
@@ -538,7 +810,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
                          ht->display_version[0] ? ht->display_version : "v0",
                          ht->complete ? "HOME record OK" : "INCOMPLETE — open Incomplete Ops (ZR) to clean up");
             }
-            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, text_x, ry + 36, 700, ht->complete ? C_SEC : C_AMBER, meta);
+            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, text_x, ry + 36, lw - 320, ht->complete ? C_SEC : C_AMBER, meta);
 
             int px = lx + lw - 165;
             if (icon) {
@@ -596,7 +868,7 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             int k = v->inc_scroll + r;
             if (k >= inc_n) break;
             const OvHomeTitle *ht = &ns->home[inc_idx[k]];
-            int ry = list_y + r * 70;
+            int ry = list_y + r * nup_step;
             ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 62, k, OV_LIST_INCOMPLETE, 0);
             bool sel = (k == v->inc_sel);
 
@@ -630,8 +902,10 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
 static void draw_forwarders(OvCanvas *c, const V2State *v) {
     const OvFwdState *fs = &v->fwd;
     const OvNupState *ns = &v->nup;
-    card(c, 28, 76, 1224, 62);
-    ov_draw_text(c, OV_FONT_BOLD, 17.5f, 48, 86, C_PRI, "Switch 2 HOME Forwarders (.nro -> HOME)");
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 58;
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_draw_text(c, OV_FONT_BOLD, 17.0f, cr.x + 20, cr.y + 8, C_PRI, "Switch 2 HOME Forwarders (.nro -> HOME)");
 
     const OvDonor *dn = (fs->donor_count > 0 && fs->donor_sel >= 0 && fs->donor_sel < fs->donor_count)
                             ? &fs->donors[fs->donor_sel] : NULL;
@@ -643,17 +917,18 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
     } else {
         snprintf(sub, sizeof(sub), "No Switch 2 (04...) donor found yet — press Y to auto-harvest from console");
     }
-    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, 48, 112, 820,
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, cr.x + 20, cr.y + 34, cr.w - 420,
                           (dn && dn->sw2 && dn->has_codeinfo) ? C_SEC : C_AMBER, sub);
 
-    int px = 1232;
-    if (ns->keys_present) px -= pill(c, px, 94, "prod.keys OK", C_EMERALD) + 10;
-    else px -= pill(c, px, 94, "NO prod.keys (.nsp only)", C_AMBER) + 10;
-    if (dn && dn->sw2 && dn->has_codeinfo) px -= pill(c, px, 94, "SW2 DONOR READY", C_CYAN) + 10;
-    else if (dn && dn->sw2) px -= pill(c, px, 94, "DONOR (NO CODEINFO)", C_AMBER) + 10;
-    else px -= pill(c, px, 94, "NO SW2 DONOR", C_ROSE) + 10;
+    int px = cr.x + cr.w - 18;
+    if (ns->keys_present) px -= pill(c, px, cr.y + 14, "prod.keys OK", C_EMERALD) + 10;
+    else px -= pill(c, px, cr.y + 14, "NO prod.keys (.nsp only)", C_AMBER) + 10;
+    if (dn && dn->sw2 && dn->has_codeinfo) px -= pill(c, px, cr.y + 14, "SW2 DONOR READY", C_CYAN) + 10;
+    else if (dn && dn->sw2) px -= pill(c, px, cr.y + 14, "DONOR (NO CODEINFO)", C_AMBER) + 10;
+    else px -= pill(c, px, cr.y + 14, "NO SW2 DONOR", C_ROSE) + 10;
 
-    int lx = 28, ly = 150, lw = 1224, lh = 492;
+    int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
+    int fwd_step = (lh >= 478) ? 62 : 58;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 62, OV_LIST_FWD, 0);
     char hdr[128];
@@ -680,7 +955,7 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
         int idx = v->fwd_scroll + r;
         if (idx < 0 || idx >= fs->count) break;
         const OvFwdApp *a = &fs->apps[idx];
-        int ry = ly + 46 + r * 62;
+        int ry = ly + 44 + r * fwd_step;
         bool sel = (idx == v->fwd_sel);
         ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 54, idx, OV_LIST_FWD, 0);
 
@@ -698,14 +973,14 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
         ov_stroke_rrect(c, lx + 26, ry + 10, 62, 34, 8.0f, 1.0f, (bc & 0x00FFFFFF) | 0xAA000000);
         ov_draw_text_center(c, OV_FONT_BOLD, 11.5f, lx + 57, ry + 20, bc, bl);
 
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 16.0f, lx + 102, ry + 7, 680, C_PRI, a->title);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 16.0f, lx + 102, ry + 7, lw - 340, C_PRI, a->title);
         char sz[32], meta[260];
         ov_format_bytes(a->size, sz, sizeof(sz));
         snprintf(meta, sizeof(meta), "sdmc:%s  •  %s%s%s  •  %s",
                  a->sd_path,
                  a->author[0] ? a->author : "Homebrew",
                  a->version[0] ? " v" : "", a->version, sz);
-        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, lx + 102, ry + 31, 860,
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, lx + 102, ry + 31, lw - 340,
                               a->has_spaces ? C_ROSE : C_SEC, meta);
 
         if (a->has_spaces) {
@@ -720,20 +995,22 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
 // ---------------- tab 5: Log Viewer ----------------
 static void draw_log(OvCanvas *c, const V2State *v) {
     const OvNupState *ns = &v->nup;
-    card(c, 28, 76, 1224, 58);
-    ov_draw_text(c, OV_FONT_BOLD, 17.0f, 48, 86, C_PRI, "Engine & Installer Log");
-    ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 48, 111, C_MUTED,
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 56;
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_draw_text(c, OV_FONT_BOLD, 17.0f, cr.x + 20, cr.y + 8, C_PRI, "Engine & Installer Log");
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, cr.x + 20, cr.y + 33, cr.w - 300, C_MUTED,
                  "Export destination: " OV_LOGS_DISPLAY_DIR "/ouncevault_YYYYMMDD_HHMMSS.log");
 
-    int px = 1232;
+    int px = cr.x + cr.w - 18;
     if (ns->incomplete_count > 0 || ns->journal_pending) {
         char warn[48];
         snprintf(warn, sizeof(warn), "RECOVERY NEEDED (%d)", ns->incomplete_count + (ns->journal_pending ? 1 : 0));
-        px -= pill(c, px, 90, warn, C_AMBER) + 10;
+        px -= pill(c, px, cr.y + 13, warn, C_AMBER) + 10;
     }
-    pill(c, px, 90, "LIVE BUFFER", C_CYAN);
+    pill(c, px, cr.y + 13, "LIVE BUFFER", C_CYAN);
 
-    int lx = 28, ly = 146, lw = 1224, lh = 496;
+    int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 22, OV_LIST_LOG, 0);
 
@@ -788,18 +1065,23 @@ static void draw_log(OvCanvas *c, const V2State *v) {
 
 static void draw_files(OvCanvas *c, const V2State *v) {
     const AppState *st = &v->fs;
-    card(c, 28, 76, 604, 64);
-    space_line(c, 48, 86, "NAND USER", &st->user_info, false);
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 60;
+    int hw = (cr.w - 16) / 2;
+    card(c, cr.x, cr.y, hw, top_h);
+    space_line_w(c, cr.x + 18, cr.y + 8, hw - 36, "NAND USER", &st->user_info, false);
     if (st->active_tab == TAB_USER_ROOT) {
-        ov_draw_text(c, OV_FONT_BOLD, 12.5f, 48, 112, C_AMBER, "WARNING: Root USER NAND (user:/) — Contents/ and save/ live here");
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 12.0f, cr.x + 18, cr.y + 34, hw - 36, C_AMBER, "WARNING: Root USER NAND (user:/) — Contents/ and save/ live here");
     } else {
-        ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 48, 112, C_MUTED, "Safe zone: user:/project_spider/   •   everything else read-only");
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, cr.x + 18, cr.y + 34, hw - 36, C_MUTED, "Safe zone: user:/project_spider/   •   everything else read-only");
     }
-    card(c, 648, 76, 604, 64);
-    space_line(c, 668, 86, "microSD", &st->sd_info, true);
-    ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 668, 112, C_MUTED, "X on SD: copy selected item to user:/project_spider/");
+    int rx = cr.x + hw + 16;
+    card(c, rx, cr.y, cr.w - hw - 16, top_h);
+    space_line_w(c, rx + 18, cr.y + 8, hw - 36, "microSD", &st->sd_info, true);
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, rx + 18, cr.y + 34, hw - 36, C_MUTED, "X on SD: copy selected item to user:/project_spider/");
 
-    int lx = 28, ly = 154, lw = 1224, lh = 480;
+    int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
+    int file_step = (lh >= 472) ? 52 : 50;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly + 46, lw, lh - 46, 52, OV_LIST_FILES, 0);
     bool spider = st->active_tab == TAB_USER;
@@ -818,10 +1100,12 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     if (v->files_move_active) {
         char mv[420];
         snprintf(mv, sizeof(mv), "Moving: %s  —  open target folder,  >  Move Here,  <  Cancel", v->files_move_name);
-        ov_fill_rrect(c, lx + 584, ly + 8, 520, 32, 8.0f, ov_rgba(0xD9, 0xB4, 0x5A, 55));
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.5f, lx + 594, ly + 15, 500, C_AMBER, mv);
+        int mv_w = lw - 690;
+        if (mv_w < 200) mv_w = 200;
+        ov_fill_rrect(c, lx + 584, ly + 8, mv_w, 32, 8.0f, ov_rgba(0xD9, 0xB4, 0x5A, 55));
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.5f, lx + 594, ly + 15, mv_w - 18, C_AMBER, mv);
     } else {
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, lx + 590, ly + 16, 450, root ? C_AMBER : C_PRI, st->cur_path[st->active_tab]);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 14.5f, lx + 588, ly + 16, lw - 680, root ? C_AMBER : C_PRI, st->cur_path[st->active_tab]);
     }
     char cnt[40];
     snprintf(cnt, sizeof(cnt), "%d items", st->entry_count);
@@ -835,7 +1119,7 @@ static void draw_files(OvCanvas *c, const V2State *v) {
         int i = st->scroll_offset + r;
         if (i >= st->entry_count) break;
         const FileEntry *e = &st->entries[i];
-        int ry = ly + 52 + r * 52;
+        int ry = ly + 50 + r * file_step;
         ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, 46, i, OV_LIST_FILES, 0);
         if (i == st->selected) {
             ov_fill_rrect(c, lx + 8, ry, lw - 16, 46, 9.0f, ov_rgb(0x2C, 0x40, 0x2E));
@@ -843,7 +1127,7 @@ static void draw_files(OvCanvas *c, const V2State *v) {
         }
         if (e->is_dir) ov_icon_folder(c, lx + 22, ry + 10, 26, e->is_protected ? C_AMBER : C_CYAN);
         else ov_icon_file(c, lx + 24, ry + 9, 26, C_SEC, C_MUTED);
-        ov_draw_text_ellipsis(c, e->is_dir ? OV_FONT_BOLD : OV_FONT_REGULAR, 16.0f, lx + 62, ry + 12, 820, e->is_protected ? C_SEC : C_PRI, e->name);
+        ov_draw_text_ellipsis(c, e->is_dir ? OV_FONT_BOLD : OV_FONT_REGULAR, 16.0f, lx + 62, ry + 12, lw - 270, e->is_protected ? C_SEC : C_PRI, e->name);
         if (e->is_protected) {
             ov_icon_lock(c, lx + lw - 190, ry + 15, 16, C_AMBER);
             ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, lx + lw - 24, ry + 14, C_AMBER, "read-only");
@@ -857,16 +1141,200 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     }
 }
 
+// ---------------- Themes & Appearance ----------------
+static void draw_layout_wireframe(OvCanvas *c, int x, int y, int w, int h, int layout_idx, bool active) {
+    uint32_t bg = ov_rgb(0x14, 0x1E, 0x16);
+    uint32_t bar = active ? C_CYAN : C_SEC;
+    uint32_t blk = active ? ov_rgba(0x85, 0xA8, 0x76, 130) : ov_rgb(0x26, 0x37, 0x28);
+    ov_fill_rrect(c, x, y, w, h, 7.0f, bg);
+    ov_stroke_rrect(c, x, y, w, h, 7.0f, 1.0f, active ? C_CYAN : C_BORDER);
+
+    if (layout_idx == OV_LAYOUT_CLASSIC) {
+        ov_fill_rrect(c, x + 5, y + 5, w - 10, 7, 2.0f, bar);
+        ov_fill_rrect(c, x + 5, y + 15, w - 10, h - 28, 3.0f, blk);
+        ov_fill_rrect(c, x + 5, y + h - 10, w - 10, 5, 2.0f, ov_rgb(0x26, 0x37, 0x28));
+    } else if (layout_idx == OV_LAYOUT_CARDS) {
+        ov_fill_rrect(c, x + 5, y + 5, 16, 6, 3.0f, bar);
+        ov_fill_rrect(c, x + 24, y + 5, 16, 6, 3.0f, blk);
+        ov_fill_rrect(c, x + 43, y + 5, w - 48, 6, 3.0f, blk);
+        int lw = (w - 14) * 2 / 3;
+        ov_fill_rrect(c, x + 5, y + 15, lw, h - 22, 3.0f, blk);
+        ov_fill_rrect(c, x + 9 + lw, y + 15, w - 14 - lw, h - 22, 3.0f, bar);
+    } else if (layout_idx == OV_LAYOUT_RAIL) {
+        ov_fill_rrect(c, x + 5, y + 5, 14, h - 10, 3.0f, bar);
+        ov_fill_rrect(c, x + 23, y + 5, w - 28, 7, 2.0f, blk);
+        ov_fill_rrect(c, x + 23, y + 15, w - 28, h - 20, 3.0f, blk);
+    } else {
+        ov_fill_rrect(c, x + 5, y + 5, w - 10, 5, 2.0f, ov_rgb(0x26, 0x37, 0x28));
+        ov_fill_rrect(c, x + 5, y + 13, w - 10, h - 27, 3.0f, blk);
+        ov_fill_rrect(c, x + 12, y + h - 11, w - 24, 7, 3.5f, bar);
+    }
+}
+
+static void draw_themes(OvCanvas *c, const V2State *v) {
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 58;
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_draw_text(c, OV_FONT_BOLD, 17.5f, cr.x + 20, cr.y + 8, C_PRI, "Themes & UI Appearance");
+    char sub[180];
+    snprintf(sub, sizeof(sub), "Theme: %s  •  Layout: %s  •  Auto-saved to ui_settings.cfg",
+             ov_theme_name(ov_theme_get()), ov_layout_name((int)ov_layout_get()));
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, cr.x + 20, cr.y + 34, cr.w - 300, C_SEC, sub);
+    pill(c, cr.x + cr.w - 18, cr.y + 14, ov_audio_muted() ? "BGM: OFF [R3]" : "BGM: ON [R3]",
+         ov_audio_muted() ? C_MUTED : C_EMERALD);
+    {
+        int aw = 148, ah = 30;
+        int ax = cr.x + cr.w - 18 - 148 - aw - 10;
+        int ay = cr.y + 14;
+        ov_fill_rrect(c, ax, ay, aw, ah, 15.0f, ov_rgba(0x7A, 0xC2, 0x83, 48));
+        ov_stroke_rrect(c, ax, ay, aw, ah, 15.0f, 1.4f, C_EMERALD);
+        ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, ax + aw / 2, ay + 7, C_EMERALD, "Arcade [L3]");
+        ov_touch_add_key(ax, ay, aw, ah, OV_KEY_L3);
+    }
+
+    int ly = cr.y + top_h + 12;
+    int lh = cr.h - top_h - 12;
+    int gap = 14;
+    int left_w = (cr.w - gap) * 63 / 100;
+    int right_w = cr.w - gap - left_w;
+    int right_x = cr.x + left_w + gap;
+
+    // ---- Section 1: Color Themes (9 themes, 3x3 grid) ----
+    card(c, cr.x, ly, left_w, lh);
+    bool sec0 = (v->theme_focus_sec == 0);
+    ov_draw_text(c, OV_FONT_BOLD, 15.5f, cr.x + 18, ly + 14, sec0 ? C_CYAN : C_PRI, "1. Color Themes (9)");
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.5f, cr.x + left_w - 18, ly + 16, C_MUTED,
+                       "Tap or D-Pad for instant live preview");
+
+    int cols = 3, rows = 3;
+    int pad = 16, cgap = 10, rgap = 10;
+    int grid_y = ly + 44;
+    int cell_w = (left_w - pad * 2 - cgap * (cols - 1)) / cols;
+    int cell_h = (lh - 58 - rgap * (rows - 1)) / rows;
+    int cur_th = ov_theme_get();
+
+    for (int i = 0; i < ov_theme_count(); i++) {
+        int col_i = i % cols;
+        int row_i = i / cols;
+        int cx = cr.x + pad + col_i * (cell_w + cgap);
+        int cy = grid_y + row_i * (cell_h + rgap);
+        bool is_act = (i == cur_th);
+        bool is_sel = (sec0 && v->theme_sel == i);
+
+        ov_touch_add(OV_HIT_ROW, cx, cy, cell_w, cell_h, i, OV_LIST_THEMES, 0);
+
+        ov_fill_rrect(c, cx, cy, cell_w, cell_h, 12.0f,
+                      is_sel ? ov_rgb(0x2C, 0x40, 0x2E) : ov_rgb(0x17, 0x22, 0x19));
+        ov_stroke_rrect(c, cx, cy, cell_w, cell_h, 12.0f,
+                        (is_sel || is_act) ? 1.8f : 1.0f,
+                        is_sel ? C_CYAN : (is_act ? C_PURPLE : C_BORDER));
+
+        OvThemeSwatches sw;
+        ov_theme_swatches(i, &sw);
+        ov_theme_set_remap(false);
+        int sx = cx + 10, sy = cy + 10, sw_w = cell_w - 20, sw_h = 34;
+        ov_fill_rrect(c, sx, sy, sw_w, sw_h, 8.0f, sw.bg);
+        ov_fill_rrect(c, sx + 4, sy + 4, sw_w * 45 / 100, sw_h - 8, 5.0f, sw.card);
+        ov_fill_rrect(c, sx + sw_w - 58, sy + 6, 22, sw_h - 12, 5.0f, sw.accent);
+        ov_fill_rrect(c, sx + sw_w - 32, sy + 6, 14, sw_h - 12, 5.0f, sw.highlight);
+        ov_fill_rrect(c, sx + sw_w - 14, sy + 10, 8, sw_h - 20, 4.0f, sw.text);
+        ov_stroke_rrect(c, sx, sy, sw_w, sw_h, 8.0f, 1.0f, (sw.accent & 0x00FFFFFF) | 0x88000000);
+        ov_theme_set_remap(true);
+
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 14.5f, cx + 12, cy + 52, cell_w - 24, C_PRI, ov_theme_name(i));
+        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, cx + 12, cy + 74, C_MUTED, ov_theme_tag(i));
+        if (is_act) {
+            int aw = ov_text_width(OV_FONT_BOLD, 10.5f, "ACTIVE") + 14;
+            ov_fill_rrect(c, cx + cell_w - 10 - aw, cy + 71, aw, 20, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
+            ov_stroke_rrect(c, cx + cell_w - 10 - aw, cy + 71, aw, 20, 10.0f, 1.0f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, cx + cell_w - 10 - aw / 2, cy + 75, C_EMERALD, "ACTIVE");
+        }
+    }
+
+    // ---- Section 2: UI Layout (4 stacked cards) ----
+    card(c, right_x, ly, right_w, lh);
+    bool sec1 = (v->theme_focus_sec == 1);
+    ov_draw_text(c, OV_FONT_BOLD, 15.5f, right_x + 18, ly + 14, sec1 ? C_CYAN : C_PRI, "2. UI Layout (4)");
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.0f, right_x + right_w - 18, ly + 16, C_MUTED, "[X] Switch section");
+
+    int lpad = 14, lgap = 10;
+    int lcard_h = (lh - 58 - lgap * (OV_LAYOUT_COUNT - 1)) / OV_LAYOUT_COUNT;
+    int cur_ly = (int)ov_layout_get();
+
+    for (int i = 0; i < OV_LAYOUT_COUNT; i++) {
+        int lx2 = right_x + lpad;
+        int ly2 = ly + 44 + i * (lcard_h + lgap);
+        int lw2 = right_w - lpad * 2;
+        bool is_act = (i == cur_ly);
+        bool is_sel = (sec1 && v->layout_sel == i);
+
+        ov_touch_add(OV_HIT_ROW, lx2, ly2, lw2, lcard_h, i, OV_LIST_LAYOUTS, 0);
+
+        ov_fill_rrect(c, lx2, ly2, lw2, lcard_h, 12.0f,
+                      is_sel ? ov_rgb(0x2C, 0x40, 0x2E) : ov_rgb(0x17, 0x22, 0x19));
+        ov_stroke_rrect(c, lx2, ly2, lw2, lcard_h, 12.0f,
+                        (is_sel || is_act) ? 1.8f : 1.0f,
+                        is_sel ? C_CYAN : (is_act ? C_PURPLE : C_BORDER));
+
+        int wf_w = 72, wf_h = lcard_h - 22;
+        if (wf_h > 54) wf_h = 54;
+        draw_layout_wireframe(c, lx2 + 12, ly2 + (lcard_h - wf_h) / 2, wf_w, wf_h, i, is_act || is_sel);
+
+        int tx = lx2 + 12 + wf_w + 14;
+        int tw = lw2 - wf_w - 38;
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, tx, ly2 + 14, tw - 62, C_PRI, ov_layout_name(i));
+        if (is_act) {
+            int aw = ov_text_width(OV_FONT_BOLD, 10.5f, "ACTIVE") + 14;
+            ov_fill_rrect(c, lx2 + lw2 - 12 - aw, ly2 + 13, aw, 20, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
+            ov_stroke_rrect(c, lx2 + lw2 - 12 - aw, ly2 + 13, aw, 20, 10.0f, 1.0f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, lx2 + lw2 - 12 - aw / 2, ly2 + 17, C_EMERALD, "ACTIVE");
+        }
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, tx, ly2 + 40, tw, C_SEC, ov_layout_desc(i));
+        if (lcard_h >= 82) {
+            const char *hint = (i == 0) ? "Original OunceVault layout"
+                             : (i == 1) ? "Adds right-side Quick Inspector on Games"
+                             : (i == 2) ? "Permanent vertical tab rail + telemetry"
+                                        : "Large touch targets on floating bottom dock";
+            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.5f, tx, ly2 + 60, tw, C_MUTED, hint);
+        }
+    }
+}
+
 // ---------------- footer / modals ----------------
 static void footer(OvCanvas *c, const V2State *v) {
+    OvUiLayout ly = ov_layout_get();
     int y = 672;
-    ov_fill_rect(c, 0, 656, OV_SCREEN_W, 64, ov_rgb(0x12, 0x1C, 0x15));
     int x = 28;
+    int max_x = 1252;
+
+    if (ly == OV_LAYOUT_RAIL) {
+        ov_fill_rrect(c, 216, 664, 1048, 44, 12.0f, ov_rgb(0x12, 0x1C, 0x15));
+        ov_stroke_rrect(c, 216, 664, 1048, 44, 12.0f, 1.0f, C_BORDER);
+        y = 674;
+        x = 230;
+        max_x = 1250;
+    } else if (ly == OV_LAYOUT_DOCK) {
+        ov_fill_rrect(c, 24, 602, 1232, 34, 10.0f, ov_rgb(0x12, 0x1C, 0x15));
+        ov_stroke_rrect(c, 24, 602, 1232, 34, 10.0f, 1.0f, C_BORDER);
+        y = 607;
+        x = 38;
+        max_x = 1244;
+    } else {
+        ov_fill_rect(c, 0, 656, OV_SCREEN_W, 64, ov_rgb(0x12, 0x1C, 0x15));
+        if (ly == OV_LAYOUT_CARDS) {
+            ov_fill_rect(c, 0, 656, OV_SCREEN_W, 1, C_BORDER);
+        }
+    }
     x = btn(c, x, y, "L/R", "Tabs");
     switch (v->tab) {
     case V2_TAB_USB:
         if (!v->usb_running) x = btn(c, x, y, "X", "Start MTP");
-        x = btn(c, x, y, "Y", v->usb_root_user_on ? "Root NAND USB: ON" : "Root NAND USB: OFF");
+        if (v->usb_running && (v->fs.mtp.transferring || v->fs.mtp.stream_finalizing)) {
+            x = btn(c, x, y, "Y", "Play Arcade");
+        } else {
+            x = btn(c, x, y, "Y", v->usb_root_user_on ? "Root NAND USB: ON" : "Root NAND USB: OFF");
+            x = btn(c, x, y, "L3", "Arcade");
+        }
         break;
     case V2_TAB_NUP:
         if (v->nup.view_mode == OV_NUP_VIEW_DUMPS) {
@@ -888,6 +1356,12 @@ static void footer(OvCanvas *c, const V2State *v) {
             if (v->nup.journal_pending) x = btn(c, x, y, "ZL", "Clear Journal");
             x = btn(c, x, y, "X", "Switch View");
         }
+        break;
+    case V2_TAB_THEMES:
+        x = btn(c, x, y, "A", "Apply");
+        x = btn(c, x, y, "X", "Switch Section");
+        x = btn(c, x, y, "-", "Next Theme");
+        x = btn(c, x, y, "L3", "Arcade");
         break;
     case V2_TAB_LOG:
         x = btn(c, x, y, "X", "Save Log to SD");
@@ -934,13 +1408,33 @@ static void footer(OvCanvas *c, const V2State *v) {
     }
     btn(c, x, y, "+", "Exit");
 
-    // Active theme + switch hint, right-aligned
-    char th[64];
-    snprintf(th, sizeof(th), "[-] Theme: %s   [R3] Music: %s", ov_theme_name(ov_theme_get()), ov_audio_muted() ? "OFF" : "ON");
-    int thw = ov_text_width(OV_FONT_REGULAR, 14.0f, th);
-    if (1252 - thw > x + 8) {
-        ov_draw_text_right(c, OV_FONT_REGULAR, 14.0f, 1252, y + 4, C_SEC, th);
-        ov_touch_add_key(1252 - thw - 6, y - 8, thw + 12, 40, OV_KEY_MINUS);
+    if (ly == OV_LAYOUT_CLASSIC || ly == OV_LAYOUT_CARDS) {
+        char th[96];
+        snprintf(th, sizeof(th), "[-] %s  •  [R3] BGM: %s", ov_theme_name(ov_theme_get()), ov_audio_muted() ? "OFF" : "ON");
+        int thw = ov_text_width(OV_FONT_REGULAR, 13.5f, th);
+        if (max_x - thw > x + 8) {
+            ov_draw_text_right(c, OV_FONT_REGULAR, 13.5f, max_x, y + 4, C_SEC, th);
+            ov_touch_add_key(max_x - thw - 6, y - 8, thw + 12, 40, OV_KEY_MINUS);
+        }
+    } else if (ly == OV_LAYOUT_DOCK) {
+        int dx = 40, dy = 644, dw = 1200, dh = 62;
+        ov_fill_rrect(c, dx, dy, dw, dh, 20.0f, C_CARD);
+        ov_stroke_rrect(c, dx, dy, dw, dh, 20.0f, 1.5f, ov_rgba(0x85, 0xA8, 0x76, 175));
+        int dgap = 6, dpad = 10;
+        int tw = (dw - dpad * 2 - dgap * (V2_TAB_COUNT - 1)) / V2_TAB_COUNT;
+        for (int i = 0; i < V2_TAB_COUNT; i++) {
+            int tx = dx + dpad + i * (tw + dgap);
+            bool act = ((int)v->tab == i);
+            if (act) {
+                ov_fill_rrect(c, tx, dy + 8, tw, dh - 16, 13.0f, ov_rgba(0x6E, 0x8F, 0x63, 90));
+                ov_stroke_rrect(c, tx, dy + 8, tw, dh - 16, 13.0f, 1.4f, ov_rgba(0xC8, 0xB5, 0x7A, 210));
+                ov_fill_rrect(c, tx + tw / 2 - 18, dy + 11, 36, 3, 1.5f, C_CYAN);
+            } else {
+                ov_fill_rrect(c, tx, dy + 8, tw, dh - 16, 13.0f, ov_rgba(255, 255, 255, 6));
+            }
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.0f, tx + tw / 2, dy + 23, act ? C_PRI : C_SEC, TAB_NAMES[i]);
+            ov_touch_add(OV_HIT_TAB, tx, dy + 4, tw, dh - 8, i, 0, 0);
+        }
     }
 }
 
@@ -983,6 +1477,13 @@ static void modal_progress(OvCanvas *c, const V2State *v) {
     }
     ov_draw_text(c, OV_FONT_REGULAR, 15.0f, x + 28, y + 126, C_SEC, s);
     ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, x + 28, y + 154, w - 56, C_MUTED, v->prog_stage);
+    {
+        int aw = 210, ah = 34, ax = x + 28, ay = y + h - 46;
+        ov_fill_rrect(c, ax, ay, aw, ah, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 55));
+        ov_stroke_rrect(c, ax, ay, aw, ah, 10.0f, 1.5f, C_EMERALD);
+        ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ax + aw / 2, ay + 8, C_PRI, "Play Arcade [Y]");
+        ov_touch_add_key(ax, ay, aw, ah, OV_KEY_Y);
+    }
     if (v->prog_cancellable || v->prog_total) ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, x + w - 28, y + 190, C_MUTED, "B: cancel");
     if (can_cancel) ov_touch_add_key(x + w - 150, y + 180, 130, 40, OV_KEY_B);
 }
@@ -1501,7 +2002,7 @@ static void draw_install_mods(OvCanvas *c, const V2State *v, int lx, int ly, int
         int idx = mi->scroll + r;
         if (idx < 0 || idx >= mi->count) break;
         const OvStagedMod *m = &mi->items[idx];
-        int ry = ly + 46 + r * 62;
+        int ry = ly + 44 + r * ((get_content_rect().h - 70 >= 478) ? 62 : 58);
         bool sel = (idx == mi->sel);
         ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 54, idx, OV_LIST_MODINST, 0);
         if (sel) {
@@ -1655,34 +2156,37 @@ static void modal_confirm_mod_uninstall(OvCanvas *c, const V2State *v) {
 static void draw_kaihen(OvCanvas *c, const V2State *v) {
     const OvKaihenState *kh = &v->kaihen;
     int sv = v->modinst.subview;
-    card(c, 28, 76, 1224, 62);
-    ov_draw_text(c, OV_FONT_BOLD, 17.5f, 48, 86, C_PRI,
+    OvLayoutRect cr = get_content_rect();
+    int top_h = 58;
+    card(c, cr.x, cr.y, cr.w, top_h);
+    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, cr.x + 20, cr.y + 8, cr.w - 360, C_PRI,
                  sv == 2 ? "Install LayeredFS Mods (ZIP or folder)"
                  : sv == 1 ? "kaiHEN LayeredFS Mods (sdmc:/kaihen/contents/)"
                            : "kaiHEN Background Plugins (sdmc:/kaihen/plugins/)");
-    ov_draw_text(c, OV_FONT_REGULAR, 13.0f, 48, 112, C_SEC,
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, cr.x + 20, cr.y + 34, cr.w - 360, C_SEC,
                  sv == 2 ? "Drop mods via USB-C into user:/project_spider/mods/  •  or SD: sdmc:/switch/ouncevault/mods/ , sdmc:/mods/"
                  : sv == 1 ? "Toggles user romfs/ and exefs/ folders only — SeedSwap files are never touched."
                            : "Toggles flags/manual.flag for boot auto-start. Status from plugin-status.txt.");
 
-    int px = 1232;
+    int px = cr.x + cr.w - 18;
     char pcnt[40], mcnt[40], icnt[40];
     snprintf(icnt, sizeof(icnt), "Install: %d", v->modinst.count);
     snprintf(mcnt, sizeof(mcnt), "Mods: %d", kh->mod_count);
     snprintf(pcnt, sizeof(pcnt), "Plugins: %d", kh->plugin_count);
     {
         int pw;
-        pw = pill(c, px, 94, icnt, sv == 2 ? C_AMBER : C_MUTED);
-        ov_touch_add(OV_HIT_SUBTAB, px - pw, 90, pw, 38, 2, OV_SUB_KAIHEN, 0);
+        pw = pill(c, px, cr.y + 14, icnt, sv == 2 ? C_AMBER : C_MUTED);
+        ov_touch_add(OV_HIT_SUBTAB, px - pw, cr.y + 10, pw, 38, 2, OV_SUB_KAIHEN, 0);
         px -= pw + 10;
-        pw = pill(c, px, 94, mcnt, sv == 1 ? C_EMERALD : C_MUTED);
-        ov_touch_add(OV_HIT_SUBTAB, px - pw, 90, pw, 38, 1, OV_SUB_KAIHEN, 0);
+        pw = pill(c, px, cr.y + 14, mcnt, sv == 1 ? C_EMERALD : C_MUTED);
+        ov_touch_add(OV_HIT_SUBTAB, px - pw, cr.y + 10, pw, 38, 1, OV_SUB_KAIHEN, 0);
         px -= pw + 10;
-        pw = pill(c, px, 94, pcnt, sv == 0 ? C_CYAN : C_MUTED);
-        ov_touch_add(OV_HIT_SUBTAB, px - pw, 90, pw, 38, 0, OV_SUB_KAIHEN, 0);
+        pw = pill(c, px, cr.y + 14, pcnt, sv == 0 ? C_CYAN : C_MUTED);
+        ov_touch_add(OV_HIT_SUBTAB, px - pw, cr.y + 10, pw, 38, 0, OV_SUB_KAIHEN, 0);
     }
 
-    int lx = 28, ly = 150, lw = 1224, lh = 492;
+    int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
+    int kh_step = (lh >= 478) ? 62 : 58;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 62, sv == 2 ? OV_LIST_MODINST : (sv == 1 ? OV_LIST_KH_MODS : OV_LIST_KH_PLUGINS), 0);
 
@@ -1699,7 +2203,7 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
             int idx = kh->plugin_scroll + r;
             if (idx < 0 || idx >= kh->plugin_count) break;
             const OvKhPlugin *pl = &kh->plugins[idx];
-            int ry = ly + 46 + r * 62;
+            int ry = ly + 44 + r * kh_step;
             bool sel = (idx == kh->plugin_sel);
             ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 54, idx, OV_LIST_KH_PLUGINS, 0);
             if (sel) {
@@ -1736,7 +2240,7 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
             int idx = kh->mod_scroll + r;
             if (idx < 0 || idx >= kh->mod_count) break;
             const OvKhMod *m = &kh->mods[idx];
-            int ry = ly + 46 + r * 62;
+            int ry = ly + 44 + r * kh_step;
             bool sel = (idx == kh->mod_sel);
             ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 54, idx, OV_LIST_KH_MODS, 0);
             if (sel) {
@@ -2192,6 +2696,7 @@ void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     case V2_TAB_FORWARDERS: draw_forwarders(c, v); break;
     case V2_TAB_KAIHEN: draw_kaihen(c, v); break;
     case V2_TAB_FILES: draw_files(c, v); break;
+    case V2_TAB_THEMES: draw_themes(c, v); break;
     case V2_TAB_LOG: draw_log(c, v); break;
     default: break;
     }
@@ -2219,11 +2724,14 @@ void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     default: break;
     }
 
-    if (v->toast.frames_left > 0 && v->toast.text[0]) {
+    if (v->arcade_open) {
+        ov_arcade_render(c, &v->arcade, &v->arcade_prog);
+    }
+    if (!v->arcade_open && v->toast.frames_left > 0 && v->toast.text[0]) {
         int tw = ov_text_width(OV_FONT_BOLD, 14.5f, v->toast.text) + 42;
         if (tw > 1100) tw = 1100;
         int tx = (OV_SCREEN_W - tw) / 2;
-        int ty = 612;
+        int ty = (ov_layout_get() == OV_LAYOUT_DOCK) ? 556 : 612;
         ov_fill_rrect(c, tx, ty, tw, 38, 19.0f, ov_rgb(0x17, 0x22, 0x19));
         ov_stroke_rrect(c, tx, ty, tw, 38, 19.0f, 1.5f, v->toast.accent_color);
         ov_draw_text_center(c, OV_FONT_BOLD, 14.5f, OV_SCREEN_W / 2, ty + 10, C_PRI, v->toast.text);

@@ -92,6 +92,11 @@ class TrailerAwareFirmwareMock(FirmwareStreamMock):
         code = self._cur_cmd
         if code in (mtp.OP_MTP_SEND_OBJECT_PROP_LIST, mtp.OP_SEND_OBJECT_INFO):
             sid = self._cur_params[0] if self._cur_params else 0
+            probe_marker = mtp.STREAM_PROBE_FILENAME.encode("utf-16le")
+            if self._is_stream(sid) and probe_marker in bytes(self._data_out_buf):
+                self._phase = "cmd"
+                self._enqueue_response(0x200B, self._cur_trans_id)  # Older NRO without .ov_stream_probe.bin
+                return
             marker = mtp.NUP_TRAILER_FILENAME.encode("utf-16le")
             if self._is_stream(sid) and marker in bytes(self._data_out_buf):
                 self.upload_order.append(mtp.NUP_TRAILER_FILENAME)

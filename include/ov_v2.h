@@ -9,6 +9,7 @@
 #include "ov_modinst.h"
 #include "ov_types.h"
 #include "ov_move.h"
+#include "ov_arcade.h"
 
 typedef enum {
     V2_TAB_USB = 0,
@@ -17,6 +18,7 @@ typedef enum {
     V2_TAB_FORWARDERS,
     V2_TAB_KAIHEN,
     V2_TAB_FILES,
+    V2_TAB_THEMES,
     V2_TAB_LOG,
     V2_TAB_COUNT,
 } V2Tab;
@@ -56,6 +58,9 @@ typedef struct {
     int  home_sel, home_scroll;
     int  inc_sel, inc_scroll;
     int  log_scroll;
+    int  theme_focus_sec; // 0 = Color Themes, 1 = UI Layout
+    int  theme_sel;
+    int  layout_sel;
     int  pending_remove_home_idx;
 
     bool usb_running;
@@ -125,6 +130,12 @@ typedef struct {
     OvStagedMod       mod_last_installed;
     bool              mod_last_source_exists;
     char              mod_result_msg[300];
+
+    bool             arcade_open;
+    bool             arcade_install_done;
+    char             arcade_install_title[128];
+    OvArcadeState    arcade;
+    OvArcadeProgress arcade_prog;
 
     ToastState toast;
     uint32_t   frame_counter;

@@ -129,6 +129,11 @@ class FirmwareStreamMock(ResumableMockTransport):
     def _finish_data_out(self):
         code = self._cur_cmd
         if code in (mtp.OP_MTP_SEND_OBJECT_PROP_LIST, mtp.OP_SEND_OBJECT_INFO):
+            sid_chk = self._cur_params[0] if self._cur_params else 0
+            if self._is_stream(sid_chk) and mtp.STREAM_PROBE_FILENAME.encode("utf-16le") in bytes(self._data_out_buf):
+                self._phase = "cmd"
+                self._enqueue_response(0x200B, self._cur_trans_id)
+                return
             super()._finish_data_out()
             self._declared_for_next = self._pending_send_expected_size
             self._declared_is_64 = code == mtp.OP_MTP_SEND_OBJECT_PROP_LIST

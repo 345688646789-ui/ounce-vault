@@ -5,6 +5,7 @@ extern "C" void app_log(const char *fmt, ...);
 #include "ov_safety.h"
 #include "ov_protect.h"
 #include "ov_nup.h"
+#include "ov_stream_probe.h"
 #include "nup_stream.h"
 #include "sha256.h"
 #include <haze.h>
@@ -930,6 +931,8 @@ class FsNupStream final : public haze::FileSystemProxyImpl {
 public:
     static constexpr const char *kResumeJsonName = ".ov_resume.json";
     static constexpr const char *kTrailerBinName = ".ov_nup_trailer.bin";
+    static constexpr const char *kProbeBinName   = ".ov_stream_probe.bin";
+    static constexpr size_t      kProbeMaxWire   = 8u * 1024u * 1024u;
     static constexpr size_t kTrailerMaxWireBytes = NUP_STREAM_PRELOAD_MAX_BYTES + 8192u;
 
     explicit FsNupStream(bool to_sd = false) : m_to_sd(to_sd) {}
@@ -974,6 +977,11 @@ public:
             *out_entry_type = FsDirEntryType_File;
             return 0;
         }
+        if (strcasecmp(rel, kProbeBinName) == 0 &&
+            (m_writing_probe || m_reading_probe || !m_probe_rsp.empty())) {
+            *out_entry_type = FsDirEntryType_File;
+            return 0;
+        }
         if ((m_pending_name[0] && strcasecmp(rel, m_pending_name) == 0) ||
             (m_job && strcasecmp(rel, m_job->filename) == 0) ||
             (m_last_valid && strcasecmp(rel, m_last_name) == 0)) {
@@ -990,6 +998,11 @@ public:
             m_trailer_wire.clear();
             m_pending_trailer.clear();
             m_pending_trailer_nup_size = 0;
+            return 0;
+        }
+        if (strcasecmp(rel, kProbeBinName) == 0) {
+            m_probe_req.clear();
+            m_probe_rsp.clear();
             return 0;
         }
         const char *dot = std::strrchr(rel, '.');
@@ -1016,7 +1029,8 @@ public:
     void SetIncomingObjectSize(const char *path, s64 size) override {
         if (size <= 0) return;
         char rel[256];
-        if (path && ExtractRel(path, rel, sizeof(rel)) && strcasecmp(rel, kTrailerBinName) == 0) {
+        if (path && ExtractRel(path, rel, sizeof(rel)) &&
+            (strcasecmp(rel, kTrailerBinName) == 0 || strcasecmp(rel, kProbeBinName) == 0)) {
             return;
         }
         const uint64_t sz = static_cast<uint64_t>(size);
@@ -1035,6 +1049,13 @@ public:
             std::vector<uint8_t>().swap(m_trailer_wire);
             m_pending_trailer.clear();
             m_pending_trailer_nup_size = 0;
+            return 0;
+        }
+        if (ExtractRel(path, rel, sizeof(rel)) && strcasecmp(rel, kProbeBinName) == 0) {
+            m_writing_probe = false;
+            m_reading_probe = false;
+            std::vector<uint8_t>().swap(m_probe_req);
+            std::vector<uint8_t>().swap(m_probe_rsp);
             return 0;
         }
         if (ExtractRel(path, rel, sizeof(rel)) && m_job && m_paused &&
@@ -1057,6 +1078,11 @@ public:
                 std::memset(out_file, 0, sizeof(*out_file));
                 return 0;
             }
+            if (strcasecmp(rel, kProbeBinName) == 0 && !m_probe_rsp.empty()) {
+                m_reading_probe = true;
+                std::memset(out_file, 0, sizeof(*out_file));
+                return 0;
+            }
             return kErrBadPath;
         }
 
@@ -1064,6 +1090,13 @@ public:
 
         if (strcasecmp(rel, kTrailerBinName) == 0) {
             m_writing_trailer = true;
+            std::memset(out_file, 0, sizeof(*out_file));
+            return 0;
+        }
+        if (strcasecmp(rel, kProbeBinName) == 0) {
+            m_writing_probe = true;
+            m_probe_req.clear();
+            m_probe_rsp.clear();
             std::memset(out_file, 0, sizeof(*out_file));
             return 0;
         }
@@ -1163,12 +1196,20 @@ public:
             *out_size = static_cast<s64>(m_trailer_wire.size());
             return 0;
         }
+        if (m_reading_probe) {
+            *out_size = static_cast<s64>(m_probe_rsp.size());
+            return 0;
+        }
+        if (m_writing_probe) {
+            *out_size = static_cast<s64>(m_probe_req.size());
+            return 0;
+        }
         *out_size = m_job ? static_cast<s64>(nup_stream_received(&m_job->stream)) : 0;
         return 0;
     }
 
     Result SetFileSize(FsFile *, s64 size) override {
-        if (m_writing_trailer) return 0;
+        if (m_writing_trailer || m_writing_probe) return 0;
         if (m_job && size > 0) {
             nup_stream_set_size(&m_job->stream, static_cast<uint64_t>(size));
             mtp_stream_set_known_size(static_cast<uint64_t>(size));
@@ -1177,6 +1218,17 @@ public:
     }
 
     Result ReadFile(FsFile *, s64 off, void *buf, u64 read_size, u32, u64 *out_bytes_read) override {
+        if (m_reading_probe) {
+            if (off < 0 || static_cast<size_t>(off) >= m_probe_rsp.size()) {
+                *out_bytes_read = 0;
+                return 0;
+            }
+            size_t avail = m_probe_rsp.size() - static_cast<size_t>(off);
+            size_t take = read_size < avail ? static_cast<size_t>(read_size) : avail;
+            if (take > 0) std::memcpy(buf, m_probe_rsp.data() + off, take);
+            *out_bytes_read = take;
+            return 0;
+        }
         if (m_reading_resume_json) {
             if (off < 0 || static_cast<size_t>(off) >= m_resume_json_len) {
                 *out_bytes_read = 0;
@@ -1194,6 +1246,16 @@ public:
 
     Result WriteFile(FsFile *, s64 off, const void *buf, u64 write_size, u32) override {
         if (off < 0) return kErrBadPath;
+        if (m_writing_probe) {
+            const uint64_t uoff = static_cast<uint64_t>(off);
+            if (uoff > kProbeMaxWire || write_size > kProbeMaxWire - uoff) {
+                return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            }
+            const size_t need = static_cast<size_t>(uoff + write_size);
+            if (need > m_probe_req.size()) m_probe_req.resize(need);
+            if (write_size > 0) std::memcpy(m_probe_req.data() + uoff, buf, static_cast<size_t>(write_size));
+            return 0;
+        }
         if (m_writing_trailer) {
             const uint64_t uoff = static_cast<uint64_t>(off);
             if (uoff > kTrailerMaxWireBytes || write_size > kTrailerMaxWireBytes - uoff) {
@@ -1242,6 +1304,15 @@ public:
         if (m_writing_trailer) {
             m_writing_trailer = false;
             ParseTrailerWire();
+            return;
+        }
+        if (m_reading_probe) {
+            m_reading_probe = false;
+            return;
+        }
+        if (m_writing_probe) {
+            m_writing_probe = false;
+            HandleProbeWire();
             return;
         }
         m_chunk_attached = false;
@@ -1342,6 +1413,29 @@ private:
     bool          m_reading_resume_json = false;
     bool          m_dir_emitted = false;
     bool          m_writing_trailer = false;
+    bool          m_writing_probe = false;
+    bool          m_reading_probe = false;
+    std::vector<uint8_t> m_probe_req;
+    std::vector<uint8_t> m_probe_rsp;
+
+    void HandleProbeWire() {
+        m_probe_rsp.resize(24u + OV_PROBE_MAX_MSG + 16u * OV_PROBE_MAX_RANGES);
+        size_t n = ov_stream_probe_handle_wire(m_probe_req.data(), m_probe_req.size(),
+                                               m_probe_rsp.data(), m_probe_rsp.size());
+        std::vector<uint8_t>().swap(m_probe_req);
+        m_probe_rsp.resize(n);
+        if (n >= 24u) {
+            uint32_t st = ReadLe32(m_probe_rsp.data() + 12);
+            uint32_t rc = ReadLe32(m_probe_rsp.data() + 16);
+            uint32_t ml = ReadLe32(m_probe_rsp.data() + 20);
+            if (st == OV_PROBE_ERROR && ml > 0 && 24u + ml <= n) {
+                std::string msg(reinterpret_cast<const char *>(m_probe_rsp.data() + 24), ml);
+                app_log("MTP stream probe rejected: %s", msg.c_str());
+            } else {
+                app_log("MTP stream probe: status=%u ranges=%u", st, rc);
+            }
+        }
+    }
     struct TrailerSlice {
         uint64_t off;
         std::vector<uint8_t> data;
@@ -1493,6 +1587,7 @@ static bool is_internal_mtp_file(const char *path) {
     const char *colon = std::strrchr(base, ':');
     if (colon) base = colon + 1;
     return strcasecmp(base, ".ov_nup_trailer.bin") == 0 ||
+           strcasecmp(base, ".ov_stream_probe.bin") == 0 ||
            strcasecmp(base, ".ov_resume.json") == 0;
 }
 

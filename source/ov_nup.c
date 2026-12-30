@@ -3,6 +3,7 @@
 // OunceVault v2B — NAND Dump (.nup/.nsp/.nsz/.xci/.xcz) Scanner, Preflight, Recovery & HOME Installer Bridge
 // Uses SeedSwap v1.13.0 engine (GPL-2.0-only, see seedswap_engine/LICENSE-SeedSwap-GPLv2).
 #include "ov_nup.h"
+#include "ov_stream_probe.h"
 #include "ov_keyscan.h"
 #include "ov_safety.h"
 #include "ov_types.h"
@@ -269,6 +270,22 @@ static bool has_path(const OvNupState *st, const char *path) {
     return false;
 }
 
+static bool ov_vfs_validate_read(void *ctx, uint64_t off, void *dst, size_t len) {
+    return nup_vfs_read(ctx, off, dst, len) == 0;
+}
+
+static bool ov_validate_vfs_dump(const char *path, const char *filename, uint64_t total_sz,
+                                 char *err_out, size_t err_cap) {
+    VfsFile *vf = vfs_open(VFS_SD, path, false);
+    if (!vf) {
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Cannot open file (%s)", vfs_last_error());
+        return false;
+    }
+    bool ok = ov_validate_dump_reader(filename, total_sz, ov_vfs_validate_read, vf, err_out, err_cap);
+    vfs_close(vf);
+    return ok;
+}
+
 static void probe_nup_item(OvNupItem *it) {
     bool is_dir = false;
     int64_t total_sz = 0;
@@ -284,6 +301,13 @@ static void probe_nup_item(OvNupItem *it) {
     if (!f) {
         it->valid = false;
         snprintf(it->note, sizeof(it->note), "Open failed (%s)", vfs_last_error());
+        return;
+    }
+    char val_err[200] = "";
+    if (!ov_validate_dump_reader(it->filename, (uint64_t)total_sz, ov_vfs_validate_read, f, val_err, sizeof(val_err))) {
+        vfs_close(f);
+        it->valid = false;
+        snprintf(it->note, sizeof(it->note), "%.120s", val_err[0] ? val_err : "Corrupted NUP file");
         return;
     }
     char err[160] = "";
@@ -344,6 +368,15 @@ static void probe_encrypted_item(OvNupItem *it, const Library *lib, const char *
     }
     it->size = (uint64_t)total_sz;
     it->est_nand_bytes = it->size;
+
+    {
+        char val_err[200] = "";
+        if (!ov_validate_vfs_dump(it->path, it->filename, (uint64_t)total_sz, val_err, sizeof(val_err))) {
+            it->valid = false;
+            snprintf(it->note, sizeof(it->note), "%.120s", val_err[0] ? val_err : "Corrupted container");
+            return;
+        }
+    }
 
     NspInfo ni;
     memset(&ni, 0, sizeof(ni));
@@ -643,6 +676,26 @@ void ov_nup_preflight_target(const OvNupState *st, const char *dump_path_in, boo
     char space_err[160] = "";
     bool nand_ok = home_where_ready(pf_where, &nand_free, space_err, sizeof(space_err));
     out->free_bytes = (nand_ok && nand_free > 0) ? (uint64_t)nand_free : 0;
+    snprintf(out->storage_label, sizeof(out->storage_label), "%s", pf_label);
+    if (out->format == OV_DUMP_NUP) {
+        out->keys_ok = true;
+    } else {
+        char kp[OV_KEYSCAN_PATH_MAX] = "";
+        find_keys_path(kp, sizeof(kp));
+        out->keys_ok = (kp[0] != 0);
+    }
+
+    {
+        char val_err[200] = "";
+        if (!ov_validate_vfs_dump(dump_path, fname, (uint64_t)total_sz, val_err, sizeof(val_err))) {
+            out->hard_blocked = true;
+            snprintf(out->hard_reason, sizeof(out->hard_reason), "%.190s",
+                     val_err[0] ? val_err : "Corrupted or truncated game file.");
+            pf_set_content_type(out);
+            out->ready = true;
+            return;
+        }
+    }
 
     if (out->format == OV_DUMP_NUP) {
         snprintf(out->storage_label, sizeof(out->storage_label), "%s", pf_label);
