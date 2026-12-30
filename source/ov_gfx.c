@@ -1,6 +1,7 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 #include "ov_gfx.h"
+#include "ov_audio.h"
 #include "ov_bg_damask.h"
 #include "ov_bg_kitty.h"
 #include "stb_image.h"
@@ -987,7 +988,7 @@ void ov_ui_settings_load(void) {
         legacy = (f != NULL);
     }
     if (f) {
-        char buf[160];
+        char buf[220];
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
         buf[n] = 0;
@@ -1000,6 +1001,8 @@ void ov_ui_settings_load(void) {
         if (parsed_th >= 0 && parsed_th < OV_THEME_COUNT) th = parsed_th;
         int parsed_ly = parse_cfg_int(buf, "layout=", -1);
         if (parsed_ly >= 0 && parsed_ly < OV_LAYOUT_COUNT) ly = parsed_ly;
+        int parsed_bgm = parse_cfg_int(buf, "bgm_track=", -1);
+        if (parsed_bgm >= 0 && parsed_bgm < OV_BGM_COUNT) ov_audio_select_saved_track(parsed_bgm);
     }
     ov_theme_set(th);
     ov_layout_set((OvUiLayout)ly);
@@ -1014,7 +1017,7 @@ bool ov_ui_settings_save(void) {
         f = fopen(OV_UI_CFG_USER_PATH, "wb");
     }
     if (!f) return false;
-    fprintf(f, "theme=%d\nlayout=%d\n", g_theme, (int)g_layout);
+    fprintf(f, "theme=%d\nlayout=%d\nbgm_track=%d\n", g_theme, (int)g_layout, ov_audio_get_track());
     return fclose(f) == 0;
 }
 

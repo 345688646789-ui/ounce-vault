@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,304 @@ def get_resume_state_path() -> str:
     return os.path.join(d, "resume_state.json")
 
 
+
+DIRECT_BUNDLE_PACE_SEC = 0.75
+PHASE_BASE = 0
+PHASE_UPDATE = 1
+PHASE_DLC = 2
+PHASE_LABELS = {
+    PHASE_BASE: "Base",
+    PHASE_UPDATE: "Update",
+    PHASE_DLC: "DLC",
+}
+
+_RE_TID_BRACKET = re.compile(r"[\[\(]([0-9a-fA-F]{16})[\]\)]")
+_RE_TID_BARE = re.compile(r"(?<![0-9a-fA-F])(01[0-9a-fA-F]{14})(?![0-9a-fA-F])")
+_RE_VER_BRACKET = re.compile(r"[\[\(]\s*v(\d+)\s*[\]\)]", re.IGNORECASE)
+_RE_VER_BARE = re.compile(r"(?:^|[\s._\-])v(\d+)(?:$|[\s._\-])", re.IGNORECASE)
+_RE_DLC_DIR = re.compile(r"(?:^|[^a-z0-9])(dlc|dlcs|aoc|addon|addons|add-on)(?:$|[^a-z0-9])", re.IGNORECASE)
+_RE_UPD_DIR = re.compile(r"(?:^|[^a-z0-9])(upd|update|updates|patch|patches)(?:$|[^a-z0-9])", re.IGNORECASE)
+_RE_DLC_TAG = re.compile(r"\[dlc\]|\[aoc\]|(?:^|[^a-z0-9])dlc(?:$|[^a-z0-9])", re.IGNORECASE)
+_RE_UPD_TAG = re.compile(r"\[upd(?:ate)?\]|\[patch\]|(?:^|[^a-z0-9])(upd|update|patch)(?:$|[^a-z0-9])", re.IGNORECASE)
+_RE_NATURAL_SPLIT = re.compile(r"(\d+)")
+
+
+@dataclasses.dataclass
+class DirectInstallItem:
+    path: str
+    real_path: str
+    name: str
+    rel_path: str
+    size: int
+    phase: int
+    phase_label: str
+    title_id: Optional[int] = None
+    title_id_hex: str = ""
+    version: Optional[int] = None
+
+
+def _natural_sort_key(text: str) -> Tuple[Any, ...]:
+    parts = _RE_NATURAL_SPLIT.split(text or "")
+    out: List[Any] = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            out.append((0, int(p), p))
+        else:
+            out.append((1, p.lower()))
+    return tuple(out)
+
+
+def _is_ignored_bundle_entry(name: str) -> bool:
+    if not name:
+        return True
+    if name.startswith("."):
+        return True
+    if name.lower() == "__macosx":
+        return True
+    return False
+
+
+def _extract_title_id(filename: str) -> Optional[int]:
+    m = _RE_TID_BRACKET.search(filename or "")
+    if m:
+        return int(m.group(1), 16)
+    m = _RE_TID_BARE.search(filename or "")
+    if m:
+        return int(m.group(1), 16)
+    return None
+
+
+def _extract_version(filename: str) -> Optional[int]:
+    stem = os.path.splitext(filename or "")[0]
+    m = _RE_VER_BRACKET.search(stem)
+    if m:
+        return int(m.group(1))
+    m = _RE_VER_BARE.search(stem)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def inspect_direct_install_paths(local_paths: List[str]) -> Dict[str, Any]:
+    """Recursively collect, deduplicate, classify and sort game packages for Direct Install.
+
+    Install order:
+      Phase 0 (Base):   .nup, or TitleID ending in 000 (not DLC/Update), or unlabelled root package;
+                        tie-broken by file size descending so a larger base precedes a smaller unlabelled file.
+      Phase 1 (Update): TitleID ending in 800, or [UPD]/update/patch tag/folder, or [vN] with N > 0 (not DLC);
+                        sorted by version ascending.
+      Phase 2 (DLC):    inside a DLC subfolder, or [DLC]/dlc tag, or TitleID with DLC bits
+                        ((tid & 0xFFF) not in (0, 0x800), or in a sibling base's +0x1000 DLC range);
+                        sorted naturally by filename.
+    """
+    raw_entries: List[Dict[str, Any]] = []
+    seen_real: set = set()
+    direct_source_paths: List[str] = []
+    other_paths: List[str] = []
+
+    for raw_p in local_paths or []:
+        if not raw_p:
+            continue
+        p = os.path.abspath(os.path.expanduser(str(raw_p)))
+        if not os.path.exists(p):
+            continue
+        if os.path.isdir(p):
+            found_in_dir = 0
+            top_name = os.path.basename(p.rstrip(os.sep)).strip().lower()
+            top_parts = [top_name] if top_name in (
+                "dlc", "dlcs", "aoc", "addon", "addons", "add-on",
+                "update", "updates", "upd", "patch", "patches",
+            ) else []
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not _is_ignored_bundle_entry(d))
+                rel_dir = os.path.relpath(root, p)
+                sub_parts = [] if rel_dir in (".", "") else rel_dir.split(os.sep)
+                rel_parts = top_parts + sub_parts
+                for fn in sorted(files):
+                    if _is_ignored_bundle_entry(fn):
+                        continue
+                    if not is_direct_install_name(fn):
+                        continue
+                    full = os.path.join(root, fn)
+                    if not os.path.isfile(full):
+                        continue
+                    rp = os.path.realpath(full)
+                    if rp in seen_real:
+                        found_in_dir += 1
+                        continue
+                    seen_real.add(rp)
+                    found_in_dir += 1
+                    try:
+                        sz = os.path.getsize(full)
+                    except OSError:
+                        sz = 0
+                    rel_path = os.path.join(*rel_parts, fn) if rel_parts else fn
+                    raw_entries.append({
+                        "path": full,
+                        "real_path": rp,
+                        "name": fn,
+                        "rel_parts": rel_parts,
+                        "rel_path": rel_path,
+                        "size": sz,
+                    })
+            if found_in_dir > 0:
+                direct_source_paths.append(p)
+            else:
+                other_paths.append(p)
+        elif os.path.isfile(p):
+            bn = os.path.basename(p)
+            if _is_ignored_bundle_entry(bn) or not is_direct_install_name(bn):
+                other_paths.append(p)
+                continue
+            rp = os.path.realpath(p)
+            direct_source_paths.append(p)
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            try:
+                sz = os.path.getsize(p)
+            except OSError:
+                sz = 0
+            raw_entries.append({
+                "path": p,
+                "real_path": rp,
+                "name": bn,
+                "rel_parts": [],
+                "rel_path": bn,
+                "size": sz,
+            })
+
+    # Pass 1: extract tags, TitleID, version, and collect candidate base TitleIDs
+    base_tids: set = set()
+    for ent in raw_entries:
+        name = ent["name"]
+        stem = os.path.splitext(name)[0]
+        rel_parts = ent["rel_parts"]
+        in_dlc_dir = any(_RE_DLC_DIR.search(part) for part in rel_parts)
+        in_upd_dir = any(_RE_UPD_DIR.search(part) for part in rel_parts)
+        has_dlc_tag = bool(_RE_DLC_TAG.search(stem))
+        has_upd_tag = bool(_RE_UPD_TAG.search(stem))
+        tid = _extract_title_id(name)
+        ver = _extract_version(name)
+        is_nup = name.lower().endswith(".nup")
+
+        ent.update({
+            "in_dlc_dir": in_dlc_dir,
+            "in_upd_dir": in_upd_dir,
+            "has_dlc_tag": has_dlc_tag,
+            "has_upd_tag": has_upd_tag,
+            "tid": tid,
+            "ver": ver,
+            "is_nup": is_nup,
+        })
+        if (
+            tid is not None
+            and (tid & 0xFFF) == 0x000
+            and not in_dlc_dir
+            and not has_dlc_tag
+            and not in_upd_dir
+            and not has_upd_tag
+        ):
+            base_tids.add(tid)
+
+    # Pass 2: assign install phase (Base=0, Update=1, DLC=2)
+    items: List[DirectInstallItem] = []
+    for ent in raw_entries:
+        tid = ent["tid"]
+        ver = ent["ver"]
+        in_sibling_dlc = False
+        if tid is not None:
+            cand_base = (tid & ~0xFFF) - 0x1000
+            if cand_base in base_tids:
+                in_sibling_dlc = True
+
+        tid_low = (tid & 0xFFF) if tid is not None else None
+        if (
+            ent["in_dlc_dir"]
+            or ent["has_dlc_tag"]
+            or (tid_low is not None and tid_low not in (0x000, 0x800))
+            or in_sibling_dlc
+        ):
+            phase = PHASE_DLC
+        elif (
+            tid_low == 0x800
+            or ent["in_upd_dir"]
+            or ent["has_upd_tag"]
+            or (not ent["is_nup"] and ver is not None and ver > 0)
+        ):
+            phase = PHASE_UPDATE
+        else:
+            phase = PHASE_BASE
+
+        items.append(
+            DirectInstallItem(
+                path=ent["path"],
+                real_path=ent["real_path"],
+                name=ent["name"],
+                rel_path=ent["rel_path"],
+                size=ent["size"],
+                phase=phase,
+                phase_label=PHASE_LABELS[phase],
+                title_id=tid,
+                title_id_hex=f"{tid:016X}" if tid is not None else "",
+                version=ver,
+            )
+        )
+
+    def _sort_key(it: DirectInstallItem) -> Tuple[Any, ...]:
+        if it.phase == PHASE_BASE:
+            return (0, -it.size, _natural_sort_key(it.name))
+        if it.phase == PHASE_UPDATE:
+            return (1, it.version if it.version is not None else 0, _natural_sort_key(it.name))
+        return (2, _natural_sort_key(it.name))
+
+    items.sort(key=_sort_key)
+    counts = {
+        "base": sum(1 for it in items if it.phase == PHASE_BASE),
+        "update": sum(1 for it in items if it.phase == PHASE_UPDATE),
+        "dlc": sum(1 for it in items if it.phase == PHASE_DLC),
+    }
+    return {
+        "items": items,
+        "game_count": len(items),
+        "counts": counts,
+        "direct_source_paths": direct_source_paths,
+        "other_paths": other_paths,
+    }
+
+
+def plan_direct_install_bundle(local_paths: List[str]) -> List[DirectInstallItem]:
+    return inspect_direct_install_paths(local_paths)["items"]
+
+
+def format_direct_bundle_summary(
+    succeeded_items: List[DirectInstallItem],
+    failed_items: List[Dict[str, Any]],
+    total_count: int,
+) -> str:
+    n_base = sum(1 for it in succeeded_items if it.phase == PHASE_BASE)
+    n_upd = sum(1 for it in succeeded_items if it.phase == PHASE_UPDATE)
+    n_dlc = sum(1 for it in succeeded_items if it.phase == PHASE_DLC)
+    parts: List[str] = []
+    if n_base:
+        parts.append(f"{n_base} Base")
+    if n_upd:
+        parts.append(f"{n_upd} Update")
+    if n_dlc:
+        parts.append(f"{n_dlc} DLC")
+    head = f"Installed {len(succeeded_items)}/{total_count}"
+    if parts:
+        head += ": " + ", ".join(parts)
+    if failed_items:
+        names = ", ".join(str(f.get("name", "?")) for f in failed_items[:5])
+        if len(failed_items) > 5:
+            names += f" (+{len(failed_items) - 5})"
+        head += f" — {len(failed_items)} failed: {names}"
+    return head
+
+
 @dataclasses.dataclass
 class TransferJob:
     direction: str  # "upload" | "download" | "backup"
@@ -65,6 +364,7 @@ class TransferJob:
     skip_existing: bool = True
     is_folder: bool = False
     direct_target: str = ""
+    bundle_items: Optional[List[DirectInstallItem]] = None
 
 
 class AppController:
@@ -93,6 +393,8 @@ class AppController:
         self.last_verified: Optional[Dict[str, Any]] = None
         self.paused_transfer: Optional[Dict[str, Any]] = self._load_resume_state()
         self._direct_storage_ids: Dict[int, str] = {}
+        self.direct_bundle: Optional[Dict[str, Any]] = None
+        self.direct_bundle_pace_sec: float = DIRECT_BUNDLE_PACE_SEC
 
         self._worker = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker.start()
@@ -231,6 +533,7 @@ class AppController:
                     "queue_len": len(self.transfer_queue),
                 },
                 "backup": dict(self.backup) if self.backup is not None else None,
+                "direct_bundle": dict(self.direct_bundle) if self.direct_bundle is not None else None,
             }
 
     def connect(self) -> Dict[str, Any]:
@@ -439,18 +742,90 @@ class AppController:
             raise MtpError("Switch 2 не подключён")
         if not local_paths:
             raise MtpError("Не выбраны файлы игр (.nup/.nsp/.nsz/.xci/.xcz) для прямой установки")
-        for p in local_paths:
+
+        # Preserve single-file Direct Install behavior 100%
+        if len(local_paths) == 1 and not os.path.isdir(local_paths[0]):
+            p = local_paths[0]
             if not os.path.isfile(p) or not is_direct_install_name(p):
                 raise MtpError(f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz: {os.path.basename(p)}")
+            st_stream = _find_direct_storage(self.client.get_storages(), target)
+            if st_stream is None:
+                raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
+            with self.state_lock:
+                self._direct_storage_ids[st_stream.storage_id] = target
+            res = self.enqueue_upload(st_stream.storage_id, ROOT_PARENT, [p], direct_target=target)
+            res["target"] = target
+            res["storage_id"] = st_stream.storage_id
+            return res
+
+        # Folder or multi-file bundle: recursively scan, classify and sort Base -> Update -> DLC
+        info = inspect_direct_install_paths(local_paths)
+        plan: List[DirectInstallItem] = info["items"]
+        if not plan:
+            bad = os.path.basename(str(local_paths[0]).rstrip(os.sep))
+            raise MtpError(
+                f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz (в «{bad}» не найдено подходящих файлов)"
+            )
         st_stream = _find_direct_storage(self.client.get_storages(), target)
         if st_stream is None:
             raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
         with self.state_lock:
             self._direct_storage_ids[st_stream.storage_id] = target
-        res = self.enqueue_upload(st_stream.storage_id, ROOT_PARENT, local_paths, direct_target=target)
-        res["target"] = target
-        res["storage_id"] = st_stream.storage_id
-        return res
+
+        # Single game inside a dropped folder -> still clean single upload, with plan metadata
+        if len(plan) == 1:
+            res = self.enqueue_upload(st_stream.storage_id, ROOT_PARENT, [plan[0].path], direct_target=target)
+            res["target"] = target
+            res["storage_id"] = st_stream.storage_id
+            res["counts"] = info["counts"]
+            res["items"] = [
+                {"name": it.name, "phase": it.phase_label, "size": it.size, "path": it.path}
+                for it in plan
+            ]
+            return res
+
+        total_bytes = sum(it.size for it in plan)
+        with self.state_lock:
+            self.direct_bundle = {
+                "phase": "queued",
+                "target": target,
+                "total_items": len(plan),
+                "done_items": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "failed_items": [],
+                "counts": dict(info["counts"]),
+                "current_index": 0,
+                "current_phase": "",
+                "current_file": "",
+                "total_bytes": total_bytes,
+                "done_bytes": 0,
+                "summary": "",
+            }
+            self.transfer_queue.append(
+                TransferJob(
+                    direction="direct_bundle",
+                    label=f"Direct Install Bundle ({len(plan)} items)",
+                    storage_id=st_stream.storage_id,
+                    parent_handle=ROOT_PARENT,
+                    direct_target=target,
+                    bundle_items=plan,
+                )
+            )
+            self.cancel_event.clear()
+            self._job_signal.set()
+        return {
+            "ok": True,
+            "queued": len(plan),
+            "bundle": True,
+            "target": target,
+            "storage_id": st_stream.storage_id,
+            "counts": info["counts"],
+            "items": [
+                {"name": it.name, "phase": it.phase_label, "size": it.size, "path": it.path}
+                for it in plan
+            ],
+        }
 
     def enqueue_upload(self, storage_id: int, parent_handle: int, local_paths: List[str], direct_target: str = "") -> Dict[str, Any]:
         if not self.client.connected:
@@ -1093,6 +1468,154 @@ class AppController:
                     self.backup["error"] = text
 
 
+    def _run_direct_bundle(self, job: TransferJob) -> None:
+        items = list(job.bundle_items or [])
+        total_items = len(items)
+        total_bytes = sum(it.size for it in items)
+        succeeded_items: List[DirectInstallItem] = []
+        failed_items: List[Dict[str, Any]] = []
+        completed_bytes = 0
+
+        with self.state_lock:
+            self.direct_bundle = {
+                "phase": "installing",
+                "target": job.direct_target or "nand",
+                "total_items": total_items,
+                "done_items": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "failed_items": [],
+                "counts": {
+                    "base": sum(1 for it in items if it.phase == PHASE_BASE),
+                    "update": sum(1 for it in items if it.phase == PHASE_UPDATE),
+                    "dlc": sum(1 for it in items if it.phase == PHASE_DLC),
+                },
+                "current_index": 0,
+                "current_phase": "",
+                "current_file": "",
+                "total_bytes": total_bytes,
+                "done_bytes": 0,
+                "summary": "",
+            }
+
+        for idx, item in enumerate(items, start=1):
+            if self.cancel_event.is_set():
+                raise MtpCancelled("Передача отменена пользователем")
+            if idx > 1 and self.direct_bundle_pace_sec > 0:
+                if self.cancel_event.wait(timeout=self.direct_bundle_pace_sec):
+                    raise MtpCancelled("Передача отменена пользователем")
+
+            item_label = f"[{idx}/{total_items} {item.phase_label}] {item.name}"
+            with self.state_lock:
+                self.transfer_file = item_label
+                self.transfer_phase = "transferring"
+                self.transfer_done = 0
+                self.transfer_total = item.size
+                self.transfer_mbps = 0.0
+                self.transfer_eta = 0.0
+                if self.direct_bundle is not None:
+                    self.direct_bundle.update(
+                        current_index=idx,
+                        current_phase=item.phase_label,
+                        current_file=item.name,
+                        done_bytes=completed_bytes,
+                    )
+
+            base_done = completed_bytes
+
+            def _bundle_prog(done: int, total: int, mbps: float, eta: float, _base=base_done) -> None:
+                with self.state_lock:
+                    self.transfer_done = done
+                    self.transfer_total = total
+                    self.transfer_mbps = mbps
+                    self.transfer_eta = eta
+                    if self.direct_bundle is not None:
+                        self.direct_bundle["done_bytes"] = _base + done
+
+            try:
+                if hasattr(self.client, "send_direct_nup_resumable"):
+                    self.client.send_direct_nup_resumable(
+                        storage_id=job.storage_id,
+                        local_path=item.path,
+                        remote_name=item.name,
+                        progress_cb=_bundle_prog,
+                        cancel_event=self.cancel_event,
+                        phase_cb=self._set_phase,
+                    )
+                elif hasattr(self.client, "send_file_resumable"):
+                    self.client.send_file_resumable(
+                        storage_id=job.storage_id,
+                        parent_handle=ROOT_PARENT,
+                        local_path=item.path,
+                        remote_name=item.name,
+                        progress_cb=_bundle_prog,
+                        cancel_event=self.cancel_event,
+                        phase_cb=self._set_phase,
+                    )
+                else:
+                    self.client.send_file(
+                        storage_id=job.storage_id,
+                        parent_handle=ROOT_PARENT,
+                        local_path=item.path,
+                        remote_name=item.name,
+                        progress_cb=_bundle_prog,
+                        cancel_event=self.cancel_event,
+                    )
+                succeeded_items.append(item)
+            except MtpCancelled:
+                with self.state_lock:
+                    if self.direct_bundle is not None:
+                        self.direct_bundle["phase"] = "cancelled"
+                raise
+            except Exception as exc:
+                if self.cancel_event.is_set():
+                    raise MtpCancelled("Передача отменена пользователем")
+                failed_items.append({
+                    "name": item.name,
+                    "phase": item.phase_label,
+                    "error": str(exc),
+                })
+                if not self.client.connected:
+                    for rem in items[idx:]:
+                        failed_items.append({
+                            "name": rem.name,
+                            "phase": rem.phase_label,
+                            "error": "Switch 2 отключён",
+                        })
+                    completed_bytes = total_bytes
+                    break
+            completed_bytes += item.size
+            with self.state_lock:
+                if self.direct_bundle is not None:
+                    self.direct_bundle.update(
+                        done_items=len(succeeded_items) + len(failed_items),
+                        succeeded=len(succeeded_items),
+                        failed=len(failed_items),
+                        failed_items=list(failed_items),
+                        done_bytes=min(total_bytes, completed_bytes),
+                    )
+
+        summary = format_direct_bundle_summary(succeeded_items, failed_items, total_items)
+        with self.state_lock:
+            self.paused_transfer = None
+            self._save_resume_state(None)
+            self.transfer_done = total_bytes if not failed_items else min(total_bytes, completed_bytes)
+            self.transfer_total = total_bytes
+            if self.direct_bundle is not None:
+                self.direct_bundle.update(
+                    phase="done",
+                    done_items=len(succeeded_items) + len(failed_items),
+                    succeeded=len(succeeded_items),
+                    failed=len(failed_items),
+                    failed_items=list(failed_items),
+                    done_bytes=total_bytes if not failed_items else min(total_bytes, completed_bytes),
+                    summary=summary,
+                )
+            if failed_items:
+                self._bump_event(notice="" if not succeeded_items else summary, error=summary)
+            else:
+                self._bump_event(notice=summary, error="")
+
     def _worker_loop(self) -> None:
         while not self._shutdown.is_set():
             self._job_signal.wait(timeout=0.5)
@@ -1121,6 +1644,8 @@ class AppController:
                         self._run_sd_backup(job)
                         with self.state_lock:
                             self._event_seq += 1
+                    elif job.direction == "direct_bundle":
+                        self._run_direct_bundle(job)
                     elif job.direction == "upload":
                         res = self._upload_item_recursive(
                             job.storage_id, job.parent_handle, job.local_path, direct_target=job.direct_target
@@ -1592,6 +2117,27 @@ def make_handler(controller: AppController):
                         self._send_json(controller.delete_switch(handles=[int(h) for h in data["handles"]]))
                     else:
                         self._send_json(controller.delete_switch(handle=int(data["handle"])))
+                elif parsed.path == "/api/direct-install/inspect":
+                    info = inspect_direct_install_paths(list(data.get("local_paths") or []))
+                    self._send_json({
+                        "ok": True,
+                        "game_count": info["game_count"],
+                        "counts": info["counts"],
+                        "direct_source_paths": info["direct_source_paths"],
+                        "other_paths": info["other_paths"],
+                        "items": [
+                            {
+                                "name": it.name,
+                                "rel_path": it.rel_path,
+                                "phase": it.phase_label,
+                                "size": it.size,
+                                "path": it.path,
+                                "title_id": it.title_id_hex,
+                                "version": it.version,
+                            }
+                            for it in info["items"]
+                        ],
+                    })
                 elif parsed.path == "/api/direct-install":
                     self._send_json(
                         controller.enqueue_direct_nup_install(

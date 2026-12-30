@@ -10,6 +10,7 @@
 #include "ov_modinst.h"
 #include "ov_touch.h"
 #include "ov_audio.h"
+#include "ov_extras.h"
 #include <switch.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -130,6 +131,18 @@ static void usb_stop(V2State *v) {
     files_list(v);
 }
 
+static bool usb_is_active_transfer(const V2State *v) {
+    return v->usb_running && (ov_mtp_is_busy() || ov_mtp_is_stream_busy() || v->fs.mtp.transferring || v->fs.mtp.stream_finalizing);
+}
+
+static bool usb_busy_guard(V2State *v) {
+    if (usb_is_active_transfer(v)) {
+        show_toast(v, "USB transfer / stream in progress — wait for it to finish", ov_rgb(0xD9, 0xB4, 0x5A));
+        return true;
+    }
+    return false;
+}
+
 static int count_log_lines(void) {
     const char *s = ov_nup_get_log();
     int n = 0;
@@ -143,9 +156,10 @@ static int count_log_lines(void) {
 }
 
 static void open_incomplete_view(V2State *v) {
-    if (v->tab == V2_TAB_USB) usb_stop(v);
     v->tab = V2_TAB_NUP;
-    ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+    if (!usb_is_active_transfer(v)) {
+        ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+    }
     v->nup.view_mode = OV_NUP_VIEW_INCOMPLETE;
     clamp_list(v->nup.incomplete_count, &v->inc_sel, &v->inc_scroll, 5);
 }
@@ -164,6 +178,7 @@ static int find_incomplete_home_idx(const OvNupState *ns, int inc_pos) {
 // Load at most ONE visible (or near-visible) uncached icon per frame, strictly OUTSIDE render_frame()
 static void pump_visible_icons(const V2State *v) {
     if (v->tab != V2_TAB_NUP || v->modal != V2_MODAL_NONE) return;
+    if (usb_is_active_transfer(v)) return;
     const OvNupState *ns = &v->nup;
     if (ns->view_mode == OV_NUP_VIEW_DUMPS && ns->count > 0) {
         int start = v->nup_scroll > 1 ? v->nup_scroll - 1 : 0;
@@ -316,16 +331,11 @@ static void mod_do_install(V2State *v) {
 
 static void switch_tab(V2State *v, int dir) {
     V2Tab old = v->tab;
-    if (old == V2_TAB_USB && v->usb_running && ov_mtp_is_stream_busy()) {
-        show_toast(v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
-        return;
-    }
     if (old == V2_TAB_FILES) v->files_move_active = false; // leaving Files drops a pending move
     v->tab = (V2Tab)(((int)v->tab + dir + V2_TAB_COUNT) % V2_TAB_COUNT);
-    if (old == V2_TAB_USB && v->tab != V2_TAB_USB) usb_stop(v);
-    if (v->tab == V2_TAB_USB) usb_start(v);
+    bool busy = usb_is_active_transfer(v);
     if (v->tab == V2_TAB_NUP) {
-        ov_nup_scan(&v->nup, v->fs.user_info.mounted);
+        if (!busy) ov_nup_scan(&v->nup, v->fs.user_info.mounted);
         clamp_list(v->nup.count, &v->nup_sel, &v->nup_scroll, 6);
         clamp_list(v->nup.home_count, &v->home_sel, &v->home_scroll, 6);
         clamp_list(v->nup.incomplete_count, &v->inc_sel, &v->inc_scroll, 5);
@@ -334,21 +344,22 @@ static void switch_tab(V2State *v, int dir) {
         int nl = count_log_lines();
         v->log_scroll = nl > 19 ? nl - 19 : 0;
     }
-    if (v->tab == V2_TAB_LAUNCHER) ov_apps_scan(&v->apps, v->fs.user_info.mounted);
+    if (v->tab == V2_TAB_LAUNCHER && !busy) ov_apps_scan(&v->apps, v->fs.user_info.mounted);
     if (v->tab == V2_TAB_FORWARDERS) {
-        if (!v->fwd.scanned) ov_fwd_scan(&v->fwd);
+        if (!v->fwd.scanned && !busy) ov_fwd_scan(&v->fwd);
         clamp_list(v->fwd.count, &v->fwd_sel, &v->fwd_scroll, 7);
     }
-    if (v->tab == V2_TAB_KAIHEN) {
+    if (v->tab == V2_TAB_KAIHEN && !busy) {
         if (!v->kaihen.scanned) ov_kaihen_scan(&v->kaihen, &v->nup);
         if (!v->modinst.scanned) modinst_rescan(v);
     }
-    if (v->tab == V2_TAB_FILES) refresh_all(v);
+    if (v->tab == V2_TAB_FILES && !busy) refresh_all(v);
     if (v->tab == V2_TAB_THEMES) {
         v->theme_sel = ov_theme_get();
         v->layout_sel = (int)ov_layout_get();
+        v->bgm_sel = ov_audio_get_track();
     }
-    ov_fs_refresh_space(&v->fs);
+    if (!busy) ov_fs_refresh_space(&v->fs);
 }
 
 
@@ -483,6 +494,205 @@ static bool files_copy_pump(void *ctx) {
 
 // ---------- actions ----------
 static uint64_t g_arcade_last_tick = 0;
+
+// ---------------- Per-game Extras Finder (Games -> HOME) ----------------
+#define OV_EXTRAS_ROWS 6
+
+static void prepare_nup_confirm_from_item(V2State *v, const OvNupItem *it);
+static int extras_visible_count(const V2State *v) {
+    if (v->extras_filter <= 0) return v->extras.count;
+    int k = v->extras_filter - 1;
+    return (k < OV_EXTRA_KIND_COUNT) ? v->extras.counts[k] : 0;
+}
+
+// Map a filtered-view index to the index in extras.items (-1 if out of range).
+static int extras_item_index(const V2State *v, int vis) {
+    if (vis < 0) return -1;
+    int n = 0;
+    for (int i = 0; i < v->extras.count; i++) {
+        if (v->extras_filter > 0 && (int)v->extras.items[i].kind != v->extras_filter - 1) continue;
+        if (n == vis) return i;
+        n++;
+    }
+    return -1;
+}
+
+static void extras_clamp(V2State *v) {
+    clamp_list(extras_visible_count(v), &v->extras_sel, &v->extras_scroll, OV_EXTRAS_ROWS);
+}
+
+static void extras_scan_current(V2State *v) {
+    int idx = v->extras_home_idx;
+    if (idx < 0 || idx >= v->nup.home_count) return;
+    const OvHomeTitle *ht = &v->nup.home[idx];
+    ov_extras_scan(&v->extras, ht->app_id, ht->name, v->fs.user_info.mounted);
+    extras_clamp(v);
+}
+
+static void extras_open_for_home(V2State *v) {
+    v->extras_home_idx = v->home_sel;
+    v->extras_filter = 0;
+    v->extras_sel = 0;
+    v->extras_scroll = 0;
+    v->extras_info = false;
+    v->extras_return = false;
+    v->prog_done = 0; v->prog_total = 100; v->prog_pct = 40;
+    v->prog_cancel = false; v->prog_cancellable = false;
+    snprintf(v->prog_title, sizeof(v->prog_title), "Extras Finder");
+    snprintf(v->prog_file, sizeof(v->prog_file), "%.127s", v->nup.home[v->home_sel].name);
+    snprintf(v->prog_stage, sizeof(v->prog_stage), "Scanning SD card + NAND user:/project_spider for updates, DLC, mods, saves, covers...");
+    v->modal = V2_MODAL_PROGRESS;
+    render_frame();
+    extras_scan_current(v);
+    v->modal = V2_MODAL_EXTRAS;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "Extras: %d update(s), %d DLC, %d mod(s), %d save(s), %d cover(s)",
+             v->extras.counts[OV_EXTRA_UPDATE], v->extras.counts[OV_EXTRA_DLC], v->extras.counts[OV_EXTRA_MOD],
+             v->extras.counts[OV_EXTRA_SAVE], v->extras.counts[OV_EXTRA_COVER]);
+    show_toast(v, msg, ov_rgb(0x6F, 0xA8, 0x9B));
+}
+
+// Build the install confirmation for a local update / DLC found by the finder,
+// reusing the scanned dump entry when the Games list already knows this file.
+static void extras_prepare_install(V2State *v, const OvExtraItem *it) {
+    for (int i = 0; i < v->nup.count; i++) {
+        char disp[512];
+        ov_nup_display_path(v->nup.items[i].path, disp, sizeof(disp));
+        if (strcasecmp(disp, it->path) == 0 || strcasecmp(v->nup.items[i].path, it->path) == 0) {
+            prepare_nup_confirm_from_item(v, &v->nup.items[i]);
+            v->extras_return = true;
+            return;
+        }
+    }
+    OvNupItem tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    snprintf(tmp.path, sizeof(tmp.path), "%s", it->path);
+    snprintf(tmp.name, sizeof(tmp.name), "%.127s", it->name);
+    tmp.title_id = it->tid;
+    tmp.size = it->size;
+    tmp.format = ov_nup_format_from_name(it->name);
+    tmp.needs_keys = (tmp.format != OV_DUMP_NUP);
+    tmp.on_sd = ov_nup_path_is_sd(it->path);
+    tmp.valid = true;
+    prepare_nup_confirm_from_item(v, &tmp);
+    v->extras_return = true;
+}
+
+static void extras_open_cover(V2State *v, const OvExtraItem *it) {
+    int idx = v->extras_home_idx;
+    if (idx < 0 || idx >= v->nup.home_count) return;
+    const OvHomeTitle *ht = &v->nup.home[idx];
+    refresh_live_keys(v, false);
+    ov_cover_scan(&v->cover, ht->app_id, ht->name, v->fs.user_info.mounted);
+    int found = -1;
+    for (int i = 0; i < v->cover.count; i++) {
+        if (strcasecmp(v->cover.items[i].name, it->name) == 0) { found = i; break; }
+    }
+    if (found < 0 && v->cover.count < OV_COVER_MAX_ITEMS) {
+        // e.g. sdmc:/covers/ is not part of the cover picker's own scan: add it so it can be applied.
+        OvCoverFile *cf = &v->cover.items[v->cover.count];
+        char extra_name[160], extra_path[OV_EXTRAS_PATH_MAX];
+        snprintf(extra_name, sizeof(extra_name), "%s", it->name);
+        snprintf(extra_path, sizeof(extra_path), "%s", it->path);
+        memset(cf, 0, sizeof(*cf));
+        snprintf(cf->name, sizeof(cf->name), "%.127s", extra_name);
+        bool sd = strncasecmp(it->path, "sdmc:", 5) == 0;
+        if (sd) snprintf(cf->path, sizeof(cf->path), "%.383s", extra_path + 5);
+        else snprintf(cf->path, sizeof(cf->path), "%.383s", extra_path);
+        cf->from_sd = sd;
+        cf->size = it->size;
+        found = v->cover.count++;
+    }
+    if (found >= 0) {
+        v->cover.sel = found;
+        clamp_list(v->cover.count, &v->cover.sel, &v->cover.scroll, 6);
+    }
+    v->extras_return = true;
+    v->modal = V2_MODAL_COVER;
+}
+
+static void extras_activate(V2State *v) {
+    int ii = extras_item_index(v, v->extras_sel);
+    if (ii < 0) return;
+    OvExtraItem *it = &v->extras.items[ii];
+    char msg[240];
+    switch (it->kind) {
+    case OV_EXTRA_UPDATE:
+    case OV_EXTRA_DLC:
+        if (usb_busy_guard(v)) return;
+        extras_prepare_install(v, it);
+        break;
+    case OV_EXTRA_MOD:
+        if (!it->can_toggle) {
+            v->extras_info = true;
+            break;
+        }
+        if (usb_busy_guard(v)) return;
+        {
+            bool ok = ov_extras_toggle_mod(it, msg, sizeof(msg));
+            if (ok) {
+                // Refresh so enabled / .disabled state and ordering are current.
+                int keep_filter = v->extras_filter, keep_sel = v->extras_sel, keep_scroll = v->extras_scroll;
+                extras_scan_current(v);
+                v->extras_filter = keep_filter;
+                v->extras_sel = keep_sel;
+                v->extras_scroll = keep_scroll;
+                extras_clamp(v);
+            }
+            show_toast(v, msg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+        }
+        break;
+    case OV_EXTRA_SAVE:
+        if (usb_busy_guard(v)) return;
+        if (v->extras_home_idx >= 0 && v->extras_home_idx < v->nup.home_count) {
+            const OvHomeTitle *ht = &v->nup.home[v->extras_home_idx];
+            saves_open_for_home(v, ht->app_id, ht->name);
+            v->extras_return = true;
+            v->modal = V2_MODAL_SAVES;
+        }
+        break;
+    case OV_EXTRA_COVER:
+        if (usb_busy_guard(v)) return;
+        extras_open_cover(v, it);
+        break;
+    default:
+        break;
+    }
+}
+
+static void extras_modal_input(V2State *v, u64 kdown) {
+    if (v->extras_info) {
+        if (kdown & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X)) v->extras_info = false;
+        return;
+    }
+    if (kdown & HidNpadButton_B) {
+        v->modal = V2_MODAL_NONE;
+        v->extras_return = false;
+        return;
+    }
+    if (kdown & (HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_ZL)) {
+        v->extras_filter = (v->extras_filter + 5) % 6;
+        v->extras_sel = v->extras_scroll = 0;
+    } else if (kdown & (HidNpadButton_Right | HidNpadButton_StickLRight | HidNpadButton_ZR)) {
+        v->extras_filter = (v->extras_filter + 1) % 6;
+        v->extras_sel = v->extras_scroll = 0;
+    } else if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+        int n = extras_visible_count(v);
+        if (n > 0) v->extras_sel = (v->extras_sel + n - 1) % n;
+    } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+        int n = extras_visible_count(v);
+        if (n > 0) v->extras_sel = (v->extras_sel + 1) % n;
+    } else if (kdown & HidNpadButton_Y) {
+        extras_scan_current(v);
+        show_toast(v, "Extras Finder: rescanned SD + NAND", ov_rgb(0x6F, 0xA8, 0x9B));
+    } else if (kdown & HidNpadButton_X) {
+        if (extras_item_index(v, v->extras_sel) >= 0) v->extras_info = true;
+    } else if (kdown & HidNpadButton_A) {
+        extras_activate(v);
+    }
+    extras_clamp(v);
+}
+
 static bool     g_arcade_prev_touch = false;
 static int      g_arcade_last_tx = 0, g_arcade_last_ty = 0;
 
@@ -502,7 +712,7 @@ static void arcade_update_progress(V2State *v) {
         snprintf(p->title, sizeof(p->title), "%.127s", v->arcade_install_title);
         return;
     }
-    if (v->tab == V2_TAB_USB && v->usb_running) {
+    if (v->usb_running) {
         const OvMtpState *m = &v->fs.mtp;
         if (m->transferring || m->stream_finalizing) {
             p->active = true;
@@ -811,6 +1021,7 @@ static void do_launch(V2State *v) {
         }
         return;
     }
+    usb_stop(v);
     envSetNextLoad(OV_RUN_SLOT, "\"" OV_RUN_SLOT "\"");
     g_launch_requested = true;
 }
@@ -983,6 +1194,7 @@ static void files_action(V2State *v, u64 kdown) {
         kdown &= ~(u64)HidNpadButton_Left;
     }
     if (kdown & HidNpadButton_Right) {
+        if (usb_busy_guard(v)) return;
         if (v->files_move_active) files_move_here(v);
         else files_move_pick(v);
         return;
@@ -1017,6 +1229,7 @@ static void files_action(V2State *v, u64 kdown) {
                                                    (st->active_tab == TAB_SD && strncmp(full, "sdmc:/", 6) == 0) ||
                                                    (st->active_tab == TAB_USER_ROOT && ov_is_root_user_nand_child(full)));
                 if (files_dump_ok) {
+                    if (usb_busy_guard(v)) return;
                     v->pending_is_queue = false;
                     v->pending_auto_delete = false;
                     OvDumpFormat fmt = ov_nup_format_from_name(e->name);
@@ -1035,6 +1248,7 @@ static void files_action(V2State *v, u64 kdown) {
                 }
                 if (l > 4 && strcasecmp(e->name + l - 4, ".nro") == 0) {
                     if (st->active_tab == TAB_SD) {
+                        if (usb_busy_guard(v)) return;
                         OvFwdApp fapp;
                         if (ov_fwd_inspect_nro(full, &fapp)) {
                             prepare_fwd_confirm(v, &fapp);
@@ -1074,6 +1288,7 @@ static void files_action(V2State *v, u64 kdown) {
     }
 
     if (kdown & HidNpadButton_X) {
+        if (usb_busy_guard(v)) return;
         if (st->active_tab != TAB_SD) {
             show_toast(v, "Switch to SD CARD (ZR) to copy files into user:/project_spider/", ov_rgb(0x6F, 0xA8, 0x9B));
         } else if (!st->user_info.mounted) {
@@ -1100,6 +1315,7 @@ static void files_action(V2State *v, u64 kdown) {
     }
 
     if (kdown & HidNpadButton_Y) {
+        if (usb_busy_guard(v)) return;
         if (st->entry_count > 0 && st->selected < st->entry_count) {
             const FileEntry *e = &st->entries[st->selected];
             char full[OV_MAX_PATH];
@@ -1268,6 +1484,18 @@ static void touch_select_row(V2State *v, int list, int idx, u64 *kdown, u64 *khe
         }
         return;
     }
+    if (list == OV_LIST_BGM) {
+        if (idx >= 0 && idx < OV_BGM_COUNT) {
+            v->theme_focus_sec = 2;
+            v->bgm_sel = idx;
+            ov_audio_set_track(idx);
+            ov_ui_settings_save();
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Music: %s", ov_audio_track_name(idx));
+            show_toast(v, msg, ov_rgb(0x7A, 0xC2, 0x83));
+        }
+        return;
+    }
     if (list == OV_LIST_LAYOUTS) {
         if (idx >= 0 && idx < ov_layout_count()) {
             v->theme_focus_sec = 1;
@@ -1296,9 +1524,11 @@ static void touch_select_row(V2State *v, int list, int idx, u64 *kdown, u64 *khe
     case OV_LIST_SAVE_FOUND:  sel = &v->saves.found_sel; scroll = &v->saves.found_scroll; count = v->saves.found_count; rows = 5; break;
     case OV_LIST_COVER:       sel = &v->cover.sel; scroll = &v->cover.scroll; count = v->cover.count; rows = 6; break;
     case OV_LIST_MOD_PICK:    sel = &v->mod_pick_sel; scroll = &v->mod_pick_scroll; count = v->nup.home_count; rows = 7; break;
+    case OV_LIST_EXTRAS:      sel = &v->extras_sel; scroll = &v->extras_scroll; count = extras_visible_count(v); rows = OV_EXTRAS_ROWS; break;
     default: return;
     }
     if (idx < 0 || idx >= count) return;
+    if (list == OV_LIST_EXTRAS && v->extras_info) return;
     if (ov_touch_row_activates(*sel, idx)) {
         *kdown |= HidNpadButton_A;   // second tap on the selected row = A (confirmations still apply)
     } else {
@@ -1334,6 +1564,7 @@ static void touch_scroll_list(V2State *v, int list, int steps) {
     case OV_LIST_SAVE_FOUND:  sel = &v->saves.found_sel; scroll = &v->saves.found_scroll; count = v->saves.found_count; rows = 5; break;
     case OV_LIST_COVER:       sel = &v->cover.sel; scroll = &v->cover.scroll; count = v->cover.count; rows = 6; break;
     case OV_LIST_MOD_PICK:    sel = &v->mod_pick_sel; scroll = &v->mod_pick_scroll; count = v->nup.home_count; rows = 7; break;
+    case OV_LIST_EXTRAS:      sel = &v->extras_sel; scroll = &v->extras_scroll; count = extras_visible_count(v); rows = OV_EXTRAS_ROWS; break;
     default: return;
     }
     if (count <= 0) return;
@@ -1364,6 +1595,14 @@ static void touch_set_subtab(V2State *v, int group, int idx) {
             if (idx >= 0 && idx <= 2) files_select_storage(v, want);
         }
         break;
+    case OV_SUB_EXTRAS:
+        if (v->modal == V2_MODAL_EXTRAS && idx >= 0 && idx < 6) {
+            v->extras_info = false;
+            v->extras_filter = idx;
+            v->extras_sel = v->extras_scroll = 0;
+            extras_clamp(v);
+        }
+        break;
     case OV_SUB_SAVES:
         if (v->modal == V2_MODAL_SAVES && idx >= 0 && idx < OV_SAVE_MODE_COUNT) {
             v->saves.mode = idx;
@@ -1378,15 +1617,10 @@ static void touch_set_subtab(V2State *v, int group, int idx) {
 
 // Called once per main-loop frame, before input is dispatched.
 static void touch_apply(V2State *v, u64 *kdown, u64 *kheld) {
-    bool busy = (v->tab == V2_TAB_USB && v->usb_running && ov_mtp_is_stream_busy());
     ov_touch_set_blocked(false);
     touch_poll_hw();
     OvTouchOut o;
     ov_touch_take(&o);
-    if (busy) {
-        *kdown |= touch_keys_to_pad(o.keys & (OV_KEY_Y | OV_KEY_L3));
-        return;
-    }
 
     *kdown |= touch_keys_to_pad(o.keys);
 
@@ -1493,6 +1727,7 @@ int main(int argc, char *argv[]) {
     v.nextload_supported = envHasNextLoad();
     v.theme_sel = ov_theme_get();
     v.layout_sel = (int)ov_layout_get();
+    v.bgm_sel = ov_audio_get_track();
     ov_arcade_init(&v.arcade);
     ov_arcade_scores_load(&v.arcade);
     v.tab = V2_TAB_USB;
@@ -1507,7 +1742,38 @@ int main(int argc, char *argv[]) {
         u64 kdown = padGetButtonsDown(&pad);
         u64 kheld = padGetButtons(&pad);
 
-        if (v.tab == V2_TAB_USB && v.usb_running) ov_mtp_sync_ui(&v.fs);
+        if (v.usb_running) ov_mtp_sync_ui(&v.fs);
+        {
+            static bool prev_usb_active = false;
+            static bool prev_usb_stream = false;
+            bool cur_active = usb_is_active_transfer(&v);
+            if (cur_active) {
+                if (ov_mtp_is_stream_busy() || v.fs.mtp.stream_finalizing) prev_usb_stream = true;
+            } else if (prev_usb_active) {
+                ov_fs_refresh_space(&v.fs);
+                if (v.tab == V2_TAB_FILES) files_list(&v);
+                else if (v.tab == V2_TAB_NUP) {
+                    ov_nup_scan(&v.nup, v.fs.user_info.mounted);
+                    clamp_list(v.nup.count, &v.nup_sel, &v.nup_scroll, 6);
+                    clamp_list(v.nup.home_count, &v.home_sel, &v.home_scroll, 6);
+                    clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
+                } else if (v.tab == V2_TAB_LAUNCHER) {
+                    ov_apps_scan(&v.apps, v.fs.user_info.mounted);
+                }
+                if (v.tab != V2_TAB_USB) {
+                    if (v.fs.mtp.has_error) {
+                        show_toast(&v, v.fs.mtp.status_text[0] ? v.fs.mtp.status_text : "USB Transfer Failed",
+                                   ov_rgb(0xD9, 0x6B, 0x6B));
+                    } else if (prev_usb_stream || v.fs.mtp.stream_done_ok) {
+                        show_toast(&v, "USB Install Complete!", ov_rgb(0x7A, 0xC2, 0x83));
+                    } else {
+                        show_toast(&v, "Transfer Complete!", ov_rgb(0x7A, 0xC2, 0x83));
+                    }
+                }
+                prev_usb_stream = false;
+            }
+            prev_usb_active = cur_active;
+        }
 
         if (v.arcade_open) {
             theme_hotkey(kdown);
@@ -1545,10 +1811,18 @@ int main(int argc, char *argv[]) {
         }
 
         if (kdown & HidNpadButton_Plus) {
-            if (v.tab == V2_TAB_USB && v.usb_running && ov_mtp_is_stream_busy()) {
-                show_toast(&v, "Direct NUP install in progress — wait for HOME install to finish", ov_rgb(0xD9, 0xA7, 0x4A));
-            } else {
+            if (!usb_busy_guard(&v)) {
                 break;
+            }
+        }
+
+        // Extras Finder: closing the install confirm / cover picker / Save Data Manager goes back to it.
+        if (v.extras_return && v.modal == V2_MODAL_NONE) {
+            v.extras_return = false;
+            if (v.tab == V2_TAB_NUP && v.nup.view_mode == OV_NUP_VIEW_HOME &&
+                v.extras_home_idx >= 0 && v.extras_home_idx < v.nup.home_count) {
+                extras_scan_current(&v);
+                v.modal = V2_MODAL_EXTRAS;
             }
         }
 
@@ -1557,6 +1831,11 @@ int main(int argc, char *argv[]) {
         else if (v.cover.preview_rgba || v.cover.preview_idx != -1) ov_cover_free_preview(&v.cover);
 
         // ---- modals ----
+        if (v.modal == V2_MODAL_EXTRAS) {
+            extras_modal_input(&v, kdown);
+            render_frame();
+            continue;
+        }
         if (v.modal == V2_MODAL_INFO) {
             if (kdown & (HidNpadButton_A | HidNpadButton_B)) v.modal = V2_MODAL_NONE;
             render_frame();
@@ -1598,6 +1877,7 @@ int main(int argc, char *argv[]) {
         if (v.modal == V2_MODAL_CONFIRM_DELETE) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char reason[192];
                 bool protected_path = ov_path_is_delete_protected(v.fs.confirm_target_path, reason, sizeof(reason));
                 bool deleted = false;
@@ -1622,6 +1902,7 @@ int main(int argc, char *argv[]) {
         if (v.modal == V2_MODAL_CONFIRM_LAUNCH) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 v.modal = V2_MODAL_NONE;
                 do_launch(&v);
                 if (g_launch_requested) break;
@@ -1645,6 +1926,7 @@ int main(int argc, char *argv[]) {
                 v.modal = V2_MODAL_NONE;
                 open_incomplete_view(&v);
             } else if ((kdown & HidNpadButton_A) && !v.pending_pf.hard_blocked) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 v.modal = V2_MODAL_NONE;
                 if (v.pending_is_queue) do_nup_queue_install(&v);
                 else do_nup_install(&v);
@@ -1699,6 +1981,7 @@ int main(int argc, char *argv[]) {
                     clamp_list(v.saves.found_count, &v.saves.found_sel, &v.saves.found_scroll, 5);
                 }
             } else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char smsg[256] = "";
                 bool ok = false;
                 if (v.saves.mode == OV_SAVE_MODE_BACKUP && v.saves.slot_count > 0) {
@@ -1715,6 +1998,7 @@ int main(int argc, char *argv[]) {
                 ov_fs_refresh_space(&v.fs);
                 show_toast(&v, smsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
             } else if (kdown & HidNpadButton_ZR) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 const OvSaveFound *ent = NULL;
                 if (v.saves.mode == OV_SAVE_MODE_EVERYWHERE && v.saves.found_count > 0) {
                     ent = &v.saves.found[v.saves.found_sel];
@@ -1757,6 +2041,7 @@ int main(int argc, char *argv[]) {
                 ov_cover_scan(&v.cover, aid, tname, v.fs.user_info.mounted);
                 show_toast(&v, "Rescanned cover folders", ov_rgb(0x6F, 0xA8, 0x9B));
             } else if ((kdown & HidNpadButton_A) && v.cover.count > 0 && v.nup.keys_present) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 v.prog_done = 0; v.prog_total = 100; v.prog_pct = 35;
                 v.prog_cancel = false; v.prog_cancellable = false;
                 snprintf(v.prog_title, sizeof(v.prog_title), "Applying Custom Cover to HOME");
@@ -1773,6 +2058,7 @@ int main(int argc, char *argv[]) {
                 v.modal = V2_MODAL_COVER;
                 show_toast(&v, cmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
             } else if ((kdown & HidNpadButton_X) && v.cover.has_backup && v.nup.keys_present) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 v.prog_done = 0; v.prog_total = 100; v.prog_pct = 50;
                 v.prog_cancel = false; v.prog_cancellable = false;
                 snprintf(v.prog_title, sizeof(v.prog_title), "Restoring Original Cover");
@@ -1798,6 +2084,7 @@ int main(int argc, char *argv[]) {
             } else if (kdown & HidNpadButton_X) {
                 mod_open_picker(&v);
             } else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 mod_do_install(&v);
             }
             render_frame();
@@ -1826,6 +2113,7 @@ int main(int argc, char *argv[]) {
                 v.modal = V2_MODAL_NONE;
                 modinst_rescan(&v);
             } else if ((kdown & HidNpadButton_Y) && v.mod_last_source_exists) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char dmsg[200] = "";
                 bool ok = ov_modinst_delete_source(&v.mod_last_installed, dmsg, sizeof(dmsg));
                 v.modal = V2_MODAL_NONE;
@@ -1840,6 +2128,7 @@ int main(int argc, char *argv[]) {
             if (kdown & HidNpadButton_B) {
                 v.modal = V2_MODAL_NONE;
             } else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char umsg[300] = "";
                 bool ok = false;
                 if (v.kaihen.mod_sel >= 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
@@ -1859,6 +2148,7 @@ int main(int argc, char *argv[]) {
             if (kdown & HidNpadButton_B) {
                 v.modal = V2_MODAL_NONE;
             } else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char kmsg[256] = "";
                 bool ok = ov_kaihen_toggle_plugin(&v.kaihen, v.pending_kh_plugin_idx, kmsg, sizeof(kmsg));
                 v.modal = V2_MODAL_NONE;
@@ -1871,6 +2161,7 @@ int main(int argc, char *argv[]) {
             if (kdown & (HidNpadButton_A | HidNpadButton_B)) {
                 v.modal = V2_MODAL_NONE;
             } else if (kdown & HidNpadButton_Y) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 char derr[160] = "";
                 if (ov_nup_delete_source(v.pending_nup_path, derr, sizeof(derr))) {
                     show_toast(&v, "Source dump deleted - NAND space freed!", ov_rgb(0x7A, 0xC2, 0x83));
@@ -1888,6 +2179,7 @@ int main(int argc, char *argv[]) {
         if (v.modal == V2_MODAL_CONFIRM_HOME_REMOVE) {
             if (kdown & HidNpadButton_B) v.modal = V2_MODAL_NONE;
             else if (kdown & HidNpadButton_A) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 int ridx = (v.pending_remove_home_idx >= 0 && v.pending_remove_home_idx < v.nup.home_count)
                                ? v.pending_remove_home_idx : v.home_sel;
                 char rmsg[320] = "";
@@ -1950,6 +2242,7 @@ int main(int argc, char *argv[]) {
                 const OvDonor *ndn = &v.fwd.donors[v.fwd.donor_sel];
                 v.pending_fwd_opts.title_id = ov_fwd_compute_tid(ndn, v.pending_fwd_app.sd_path, v.pending_fwd_salt);
             } else if ((kdown & HidNpadButton_A) && !hard_block) {
+                if (usb_busy_guard(&v)) { render_frame(); continue; }
                 v.modal = V2_MODAL_NONE;
                 do_fwd_install(&v);
             }
@@ -2017,14 +2310,24 @@ int main(int argc, char *argv[]) {
         }
 
         // ---- per-tab actions ----
+        if (usb_is_active_transfer(&v) && (kdown & HidNpadButton_Y)) {
+            arcade_open_overlay(&v);
+            render_frame();
+            continue;
+        }
         if (v.tab == V2_TAB_USB) {
-            if ((kdown & HidNpadButton_X) && !v.usb_running) usb_start(&v);
-            else if (kdown & HidNpadButton_StickL) {
+            if (kdown & HidNpadButton_X) {
+                if (!v.usb_running) {
+                    usb_start(&v);
+                    if (v.usb_running) show_toast(&v, "USB-C MTP started", ov_rgb(0x7A, 0xC2, 0x83));
+                } else if (!usb_busy_guard(&v)) {
+                    usb_stop(&v);
+                    show_toast(&v, "USB-C MTP stopped", ov_rgb(0x6F, 0xA8, 0x9B));
+                }
+            } else if (kdown & HidNpadButton_StickL) {
                 arcade_open_overlay(&v);
             } else if (kdown & HidNpadButton_Y) {
-                if (v.usb_running && (ov_mtp_is_stream_busy() || v.fs.mtp.transferring || v.fs.mtp.stream_finalizing)) {
-                    arcade_open_overlay(&v);
-                } else if (v.usb_root_user_on) {
+                if (v.usb_root_user_on) {
                     v.usb_root_user_on = false;
                     ov_mtp_set_root_user_enabled(false);
                     if (v.usb_running) {
@@ -2042,11 +2345,13 @@ int main(int argc, char *argv[]) {
                 clamp_list(v.nup.incomplete_count, &v.inc_sel, &v.inc_scroll, 5);
             } else if (v.nup.view_mode == OV_NUP_VIEW_DUMPS) {
                 if (kdown & HidNpadButton_ZL) {
-                    char pmsg[240] = "";
-                    bool ok = ov_nup_deploy_plugin(&v.nup, pmsg, sizeof(pmsg));
-                    info_reset(&v, ok ? "kaiHEN sig plugin (v1.13.0)" : "Plugin deploy failed", !ok);
-                    info_add(&v, "%.175s", pmsg);
-                    v.modal = V2_MODAL_INFO;
+                    if (!usb_busy_guard(&v)) {
+                        char pmsg[240] = "";
+                        bool ok = ov_nup_deploy_plugin(&v.nup, pmsg, sizeof(pmsg));
+                        info_reset(&v, ok ? "kaiHEN sig plugin (v1.13.0)" : "Plugin deploy failed", !ok);
+                        info_add(&v, "%.175s", pmsg);
+                        v.modal = V2_MODAL_INFO;
+                    }
                 } else if ((kdown & HidNpadButton_ZR) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
                     OvNupItem *it = &v.nup.items[v.nup_sel];
                     if (!it->queued) refresh_live_keys(&v, false);
@@ -2061,11 +2366,13 @@ int main(int argc, char *argv[]) {
                         show_toast(&v, qmsg, ov_rgb(0x6F, 0xA8, 0x9B));
                     }
                 } else if ((kdown & HidNpadButton_A) && v.nup.count > 0 && v.nup_sel < v.nup.count) {
-                    if (count_queued_dumps(&v.nup) > 0) {
-                        prepare_nup_queue_confirm(&v);
-                    } else {
-                        const OvNupItem *it = &v.nup.items[v.nup_sel];
-                        prepare_nup_confirm_from_item(&v, it);
+                    if (!usb_busy_guard(&v)) {
+                        if (count_queued_dumps(&v.nup) > 0) {
+                            prepare_nup_queue_confirm(&v);
+                        } else {
+                            const OvNupItem *it = &v.nup.items[v.nup_sel];
+                            prepare_nup_confirm_from_item(&v, it);
+                        }
                     }
                 } else if (kdown & HidNpadButton_Y) {
                     ov_icons_invalidate_all();
@@ -2081,49 +2388,69 @@ int main(int argc, char *argv[]) {
                 }
             } else if (v.nup.view_mode == OV_NUP_VIEW_HOME) {
                 if ((kdown & HidNpadButton_A) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
-                    char rmsg[320] = "";
-                    bool ok = ov_nup_home_repair(&v.nup, v.home_sel, rmsg, sizeof(rmsg));
-                    ov_nup_scan(&v.nup, v.fs.user_info.mounted);
-                    show_toast(&v, rmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                    if (!usb_busy_guard(&v)) {
+                        char rmsg[320] = "";
+                        bool ok = ov_nup_home_repair(&v.nup, v.home_sel, rmsg, sizeof(rmsg));
+                        ov_nup_scan(&v.nup, v.fs.user_info.mounted);
+                        show_toast(&v, rmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                    }
                 } else if ((kdown & HidNpadButton_B) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
-                    const OvHomeTitle *ht = &v.nup.home[v.home_sel];
-                    ov_cover_scan(&v.cover, ht->app_id, ht->name, v.fs.user_info.mounted);
-                    v.modal = V2_MODAL_COVER;
+                    if (!usb_busy_guard(&v)) {
+                        const OvHomeTitle *ht = &v.nup.home[v.home_sel];
+                        ov_cover_scan(&v.cover, ht->app_id, ht->name, v.fs.user_info.mounted);
+                        v.modal = V2_MODAL_COVER;
+                    }
                 } else if ((kdown & HidNpadButton_ZR) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
-                    const OvHomeTitle *ht = &v.nup.home[v.home_sel];
-                    saves_open_for_home(&v, ht->app_id, ht->name);
-                    v.modal = V2_MODAL_SAVES;
+                    if (!usb_busy_guard(&v)) {
+                        const OvHomeTitle *ht = &v.nup.home[v.home_sel];
+                        saves_open_for_home(&v, ht->app_id, ht->name);
+                        v.modal = V2_MODAL_SAVES;
+                    }
                 } else if ((kdown & HidNpadButton_Y) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
-                    v.pending_remove_home_idx = v.home_sel;
-                    v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                    if (!usb_busy_guard(&v)) {
+                        v.pending_remove_home_idx = v.home_sel;
+                        v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                    }
+                } else if ((kdown & HidNpadButton_StickL) && v.nup.home_count > 0 && v.home_sel < v.nup.home_count) {
+                    if (!usb_busy_guard(&v)) extras_open_for_home(&v);
                 } else if (kdown & HidNpadButton_ZL) {
-                    ov_blacklist_probe(&v.bl_status);
-                    v.modal = V2_MODAL_BLACKLIST;
+                    if (!usb_busy_guard(&v)) {
+                        ov_blacklist_probe(&v.bl_status);
+                        v.modal = V2_MODAL_BLACKLIST;
+                    }
                 }
             } else {
                 // OV_NUP_VIEW_INCOMPLETE: clean up interrupted installs or clear pending journal
                 if ((kdown & HidNpadButton_ZL) && v.nup.journal_pending) {
-                    char jmsg[240] = "";
-                    bool ok = ov_nup_clear_journal(&v.nup, jmsg, sizeof(jmsg));
-                    show_toast(&v, jmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                    if (!usb_busy_guard(&v)) {
+                        char jmsg[240] = "";
+                        bool ok = ov_nup_clear_journal(&v.nup, jmsg, sizeof(jmsg));
+                        show_toast(&v, jmsg, ok ? ov_rgb(0x7A, 0xC2, 0x83) : ov_rgb(0xD9, 0x6B, 0x6B));
+                    }
                 } else if ((kdown & (HidNpadButton_A | HidNpadButton_Y)) && v.nup.incomplete_count > 0) {
-                    int hidx = find_incomplete_home_idx(&v.nup, v.inc_sel);
-                    if (hidx >= 0) {
-                        v.pending_remove_home_idx = hidx;
-                        v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                    if (!usb_busy_guard(&v)) {
+                        int hidx = find_incomplete_home_idx(&v.nup, v.inc_sel);
+                        if (hidx >= 0) {
+                            v.pending_remove_home_idx = hidx;
+                            v.modal = V2_MODAL_CONFIRM_HOME_REMOVE;
+                        }
                     }
                 }
             }
         } else if (v.tab == V2_TAB_LAUNCHER) {
-            if ((kdown & HidNpadButton_A) && v.apps.count > 0) v.modal = V2_MODAL_CONFIRM_LAUNCH;
+            if ((kdown & HidNpadButton_A) && v.apps.count > 0) {
+                if (!usb_busy_guard(&v)) v.modal = V2_MODAL_CONFIRM_LAUNCH;
+            }
             if (kdown & HidNpadButton_X) {
-                ov_apps_scan(&v.apps, v.fs.user_info.mounted);
-                clamp_list(v.apps.count, &v.app_sel, &v.app_scroll, 8);
-                show_toast(&v, "Rescanned " OV_APPS_DIR, ov_rgb(0x6F, 0xA8, 0x9B));
+                if (!usb_busy_guard(&v)) {
+                    ov_apps_scan(&v.apps, v.fs.user_info.mounted);
+                    clamp_list(v.apps.count, &v.app_sel, &v.app_scroll, 8);
+                    show_toast(&v, "Rescanned " OV_APPS_DIR, ov_rgb(0x6F, 0xA8, 0x9B));
+                }
             }
         } else if (v.tab == V2_TAB_FORWARDERS) {
             if ((kdown & HidNpadButton_A) && v.fwd.count > 0 && v.fwd_sel < v.fwd.count) {
-                prepare_fwd_confirm(&v, &v.fwd.apps[v.fwd_sel]);
+                if (!usb_busy_guard(&v)) prepare_fwd_confirm(&v, &v.fwd.apps[v.fwd_sel]);
             } else if ((kdown & HidNpadButton_X) && v.fwd.donor_count > 1) {
                 v.fwd.donor_sel = (v.fwd.donor_sel + 1) % v.fwd.donor_count;
                 char dmsg[140];
@@ -2164,7 +2491,7 @@ int main(int argc, char *argv[]) {
                 show_toast(&v, v.modinst.subview == 2 ? "Rescanned mod drop folders" : "Rescanned kaiHEN plugins & LayeredFS mods",
                            ov_rgb(0x6F, 0xA8, 0x9B));
             } else if ((kdown & HidNpadButton_X) && v.modinst.subview == 1) {
-                if (v.kaihen.mod_count > 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
+                if (!usb_busy_guard(&v) && v.kaihen.mod_count > 0 && v.kaihen.mod_sel < v.kaihen.mod_count) {
                     const OvKhMod *km = &v.kaihen.mods[v.kaihen.mod_sel];
                     if (ov_modinst_manifest_count(km->tid_hex) > 0) {
                         v.modal = V2_MODAL_CONFIRM_MOD_UNINSTALL;
@@ -2174,7 +2501,8 @@ int main(int argc, char *argv[]) {
                     }
                 }
             } else if (kdown & HidNpadButton_A) {
-                if (v.modinst.subview == 0 && v.kaihen.plugin_count > 0 && v.kaihen.plugin_sel < v.kaihen.plugin_count) {
+                if (usb_busy_guard(&v)) { /* read-only browsing allowed */ }
+                else if (v.modinst.subview == 0 && v.kaihen.plugin_count > 0 && v.kaihen.plugin_sel < v.kaihen.plugin_count) {
                     const OvKhPlugin *pl = &v.kaihen.plugins[v.kaihen.plugin_sel];
                     if (pl->is_critical && pl->boot_enabled) {
                         v.pending_kh_plugin_idx = v.kaihen.plugin_sel;
@@ -2210,7 +2538,7 @@ int main(int argc, char *argv[]) {
                 arcade_open_overlay(&v);
             }
             if (kdown & (HidNpadButton_X | HidNpadButton_ZL | HidNpadButton_ZR)) {
-                v.theme_focus_sec = 1 - v.theme_focus_sec;
+                v.theme_focus_sec = (v.theme_focus_sec + 1) % 3;
             }
             if (v.theme_focus_sec == 0) {
                 int old_sel = v.theme_sel;
@@ -2226,6 +2554,7 @@ int main(int argc, char *argv[]) {
                     if (row > 0) v.theme_sel -= 3;
                 } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
                     if (v.theme_sel + 3 < cnt) v.theme_sel += 3;
+                    else v.theme_focus_sec = 2;
                 }
                 if (v.theme_sel != old_sel || (kdown & HidNpadButton_A)) {
                     ov_theme_set(v.theme_sel);
@@ -2236,7 +2565,7 @@ int main(int argc, char *argv[]) {
                         show_toast(&v, msg, ov_rgb(0x7A, 0xC2, 0x83));
                     }
                 }
-            } else {
+            } else if (v.theme_focus_sec == 1) {
                 int old_ly = v.layout_sel;
                 int lcnt = ov_layout_count();
                 if (kdown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
@@ -2245,6 +2574,7 @@ int main(int argc, char *argv[]) {
                     if (v.layout_sel > 0) v.layout_sel--;
                 } else if (kdown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
                     if (v.layout_sel + 1 < lcnt) v.layout_sel++;
+                    else v.theme_focus_sec = 2;
                 }
                 if (v.layout_sel != old_ly || (kdown & HidNpadButton_A)) {
                     ov_layout_set((OvUiLayout)v.layout_sel);
@@ -2253,6 +2583,24 @@ int main(int argc, char *argv[]) {
                         char msg[96];
                         snprintf(msg, sizeof(msg), "Layout saved: %s", ov_layout_name(v.layout_sel));
                         show_toast(&v, msg, ov_rgb(0x6F, 0xA8, 0x9B));
+                    }
+                }
+            } else {
+                int old_bgm = v.bgm_sel;
+                if (kdown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                    v.theme_focus_sec = 0;
+                } else if (kdown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) {
+                    if (v.bgm_sel > 0) v.bgm_sel--;
+                } else if (kdown & (HidNpadButton_Right | HidNpadButton_StickLRight)) {
+                    if (v.bgm_sel + 1 < OV_BGM_COUNT) v.bgm_sel++;
+                }
+                if (v.bgm_sel != old_bgm || (kdown & HidNpadButton_A)) {
+                    ov_audio_set_track(v.bgm_sel);
+                    ov_ui_settings_save();
+                    if (kdown & HidNpadButton_A) {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "Music saved: %s", ov_audio_track_name(v.bgm_sel));
+                        show_toast(&v, msg, ov_rgb(0x7A, 0xC2, 0x83));
                     }
                 }
             }

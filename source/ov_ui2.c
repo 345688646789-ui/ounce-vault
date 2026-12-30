@@ -5,6 +5,7 @@
 #include "ov_ui.h"
 #include "ov_audio.h"
 #include "ov_touch.h"
+#include "ov_extras.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -27,13 +28,30 @@ typedef struct {
     int x, y, w, h;
 } OvLayoutRect;
 
-static OvLayoutRect get_content_rect(void) {
+static bool g_bg_banner_on = false;
+
+static bool usb_bg_banner_active(const V2State *v) {
+    if (!v || v->tab == V2_TAB_USB || !v->usb_running) return false;
+    const OvMtpState *m = &v->fs.mtp;
+    return m->transferring || m->stream_finalizing;
+}
+
+static OvLayoutRect get_base_content_rect(void) {
     switch (ov_layout_get()) {
     case OV_LAYOUT_CARDS: return (OvLayoutRect){ 28,  78, 1224, 564 };
     case OV_LAYOUT_RAIL:  return (OvLayoutRect){ 216, 72, 1048, 584 };
     case OV_LAYOUT_DOCK:  return (OvLayoutRect){ 24,  54, 1232, 540 };
     default:              return (OvLayoutRect){ 28,  76, 1224, 566 };
     }
+}
+
+static OvLayoutRect get_content_rect(void) {
+    OvLayoutRect r = get_base_content_rect();
+    if (g_bg_banner_on) {
+        r.y += 44;
+        r.h -= 44;
+    }
+    return r;
 }
 
 // Map a drawn button glyph ("A", "B", "ZL/ZR", "A / B", ...) to the key a tap injects.
@@ -48,6 +66,7 @@ static uint32_t touch_key_for_glyph(const char *b) {
     if (!strcmp(b, "ZR") || !strcmp(b, "ZL/ZR")) return OV_KEY_ZR;
     if (!strcmp(b, "+")) return OV_KEY_PLUS;
     if (!strcmp(b, "-")) return OV_KEY_MINUS;
+    if (!strcmp(b, "L3")) return OV_KEY_L3;
     if (!strcmp(b, "<")) return OV_KEY_LEFT;
     if (!strcmp(b, ">")) return OV_KEY_RIGHT;
     return 0;
@@ -91,7 +110,7 @@ static void header(OvCanvas *c, const V2State *v) {
     if (ly == OV_LAYOUT_CLASSIC) {
         ov_icon_vault(c, 28, 14, 40, C_CYAN, C_EMERALD);
         ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 13, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 81, 39, C_MUTED, "v2.0.0-b4  •  Port made by CATLANTERN with Grok Bot");
+        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 81, 39, C_MUTED, "v2.0.0-b5  •  Port made by CATLANTERN with Grok Bot");
         ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 81, 55, C_PURPLE, "Valt edition • Stay offline, play free.");
 
         int sx = 446, sy = 14, sw = 806, sh = 42;
@@ -118,7 +137,7 @@ static void header(OvCanvas *c, const V2State *v) {
         ov_stroke_rrect(c, 28, 14, 214, 46, 14.0f, 1.1f, C_BORDER);
         ov_icon_vault(c, 38, 21, 32, C_CYAN, C_EMERALD);
         ov_draw_text(c, OV_FONT_BOLD, 18.5f, 78, 19, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 79, 41, C_PURPLE, "v2.0.0-b4 • Console Cards");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 79, 41, C_PURPLE, "v2.0.0-b5 • Console Cards");
 
         // Individual rounded pill tabs
         int sx = 256, sy = 16, gap = 6;
@@ -143,7 +162,7 @@ static void header(OvCanvas *c, const V2State *v) {
         card(c, 16, 16, 184, 688);
         ov_icon_vault(c, 30, 28, 34, C_CYAN, C_EMERALD);
         ov_draw_text(c, OV_FONT_BOLD, 18.0f, 72, 27, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 73, 49, C_PURPLE, "v2.0.0-b4 • Rail");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 73, 49, C_PURPLE, "v2.0.0-b5 • Rail");
         ov_fill_rect(c, 28, 76, 160, 1, C_BORDER);
 
         for (int i = 0; i < V2_TAB_COUNT; i++) {
@@ -204,7 +223,7 @@ static void header(OvCanvas *c, const V2State *v) {
     ov_fill_rect(c, 0, 45, OV_SCREEN_W, 1, C_BORDER);
     ov_icon_vault(c, 24, 9, 28, C_CYAN, C_EMERALD);
     ov_draw_text(c, OV_FONT_BOLD, 18.0f, 62, 13, C_PRI, "OunceVault");
-    ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 178, 17, C_MUTED, "v2.0.0-b4  •  Valt edition");
+    ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 178, 17, C_MUTED, "v2.0.0-b5  •  Valt edition");
     ov_fill_rrect(c, 356, 10, 120, 26, 13.0f, ov_rgba(0x6E, 0x8F, 0x63, 75));
     ov_stroke_rrect(c, 356, 10, 120, 26, 13.0f, 1.0f, ov_rgba(0xC8, 0xB5, 0x7A, 180));
     ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, 416, 16, C_PRI, TAB_NAMES[v->tab]);
@@ -256,6 +275,92 @@ static void progress_bar(OvCanvas *c, int x, int y, int w, int h, double frac, u
     int fw = (int)(w * frac);
     if (fw >= h) ov_fill_rrect(c, x, y, fw, h, h / 2.0f, col);
     else if (fw > 0) ov_fill_rect(c, x, y, fw, h, col);
+}
+
+static void draw_usb_bg_banner(OvCanvas *c, const V2State *v) {
+    if (!g_bg_banner_on) return;
+    const OvMtpState *m = &v->fs.mtp;
+    OvLayoutRect base = get_base_content_rect();
+    int bx = base.x, by = base.y, bw = base.w, bh = 36;
+
+    bool is_stream = m->stream_finalizing ||
+                     strstr(m->op_label, "STREAM") != NULL ||
+                     strstr(m->active_storage, "Direct") != NULL ||
+                     strstr(m->active_storage, "HOME") != NULL;
+    uint32_t accent = m->stream_finalizing ? C_AMBER : (is_stream ? C_EMERALD : C_CYAN);
+
+    ov_fill_rrect(c, bx, by, bw, bh, 10.0f, ov_rgb(0x17, 0x22, 0x19));
+    ov_stroke_rrect(c, bx, by, bw, bh, 10.0f, 1.4f, (accent & 0x00FFFFFF) | 0xCC000000);
+
+    // Left badge: STREAM or USB
+    const char *badge = is_stream ? "STREAM" : "USB";
+    int badge_w = is_stream ? 70 : 48;
+    int badge_x = bx + 10;
+    ov_fill_rrect(c, badge_x, by + 7, badge_w, 22, 7.0f, (accent & 0x00FFFFFF) | 0x28000000);
+    ov_stroke_rrect(c, badge_x, by + 7, badge_w, 22, 7.0f, 1.0f, (accent & 0x00FFFFFF) | 0xBB000000);
+    ov_draw_text_center(c, OV_FONT_BOLD, 11.5f, badge_x + badge_w / 2, by + 11, accent, badge);
+
+    // Right-side tappable pills: [Y] Arcade and USB
+    int usb_w = 54, usb_h = 24;
+    int usb_x = bx + bw - 8 - usb_w;
+    int usb_y = by + 6;
+    ov_fill_rrect(c, usb_x, usb_y, usb_w, usb_h, 8.0f, (C_CYAN & 0x00FFFFFF) | 0x22000000);
+    ov_stroke_rrect(c, usb_x, usb_y, usb_w, usb_h, 8.0f, 1.1f, (C_CYAN & 0x00FFFFFF) | 0xBB000000);
+    ov_draw_text_center(c, OV_FONT_BOLD, 11.5f, usb_x + usb_w / 2, usb_y + 5, C_CYAN, "USB");
+    ov_touch_add(OV_HIT_TAB, usb_x - 2, by, usb_w + 6, bh, V2_TAB_USB, 0, 0);
+
+    int arc_w = 104, arc_h = 24;
+    int arc_x = usb_x - 8 - arc_w;
+    int arc_y = by + 6;
+    ov_fill_rrect(c, arc_x, arc_y, arc_w, arc_h, 8.0f, (C_EMERALD & 0x00FFFFFF) | 0x2E000000);
+    ov_stroke_rrect(c, arc_x, arc_y, arc_w, arc_h, 8.0f, 1.2f, C_EMERALD);
+    ov_draw_text_center(c, OV_FONT_BOLD, 11.5f, arc_x + arc_w / 2, arc_y + 5, C_PRI, "[Y] Arcade");
+    ov_touch_add_key(arc_x - 2, by, arc_w + 4, bh, OV_KEY_Y);
+
+    // Stats string
+    double frac = 0.0;
+    char stats[96];
+    if (m->stream_finalizing && m->file_bytes_total == 0) {
+        frac = 1.0;
+        snprintf(stats, sizeof(stats), "Finalizing HOME...");
+    } else if (m->file_bytes_total > 0) {
+        frac = (double)m->file_bytes_done / (double)m->file_bytes_total;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        snprintf(stats, sizeof(stats), "%.1f%%  •  %.1f MB/s", frac * 100.0, m->speed_mbps);
+    } else {
+        frac = 1.0;
+        char bsz[32];
+        ov_format_bytes(m->file_bytes_done, bsz, sizeof(bsz));
+        snprintf(stats, sizeof(stats), "%s  •  %.1f MB/s", bsz, m->speed_mbps);
+    }
+    int stats_w = ov_text_width(OV_FONT_BOLD, 12.5f, stats);
+    int stats_right = arc_x - 12;
+    ov_draw_text_right(c, OV_FONT_BOLD, 12.5f, stats_right, by + 10, C_PRI, stats);
+
+    // Animated progress bar
+    int bar_w = (bw >= 1150) ? 184 : 146;
+    int bar_h = 10;
+    int bar_x = stats_right - stats_w - 14 - bar_w;
+    int bar_y = by + (bh - bar_h) / 2;
+    progress_bar(c, bar_x, bar_y, bar_w, bar_h, frac, accent);
+    int fw = (int)(bar_w * frac);
+    if (fw > 24) {
+        int shim_w = 22;
+        int span = fw - shim_w;
+        int sx = bar_x + (span > 0 ? (int)((v->frame_counter * 3u) % (unsigned)span) : 0);
+        ov_fill_rrect(c, sx, bar_y + 1, shim_w, bar_h - 2, 4.0f, ov_rgba(255, 255, 255, 58));
+    }
+
+    // Filename (basename preferred for readability)
+    const char *fname = m->current_file[0] ? m->current_file : m->status_text;
+    const char *slash = strrchr(fname, '/');
+    if (slash && slash[1]) fname = slash + 1;
+    int name_x = badge_x + badge_w + 12;
+    int name_w = bar_x - name_x - 14;
+    if (name_w > 40) {
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.5f, name_x, by + 9, name_w, C_PRI, fname);
+    }
 }
 
 // ---------------- USB ----------------
@@ -337,7 +442,7 @@ static void draw_usb(OvCanvas *c, const V2State *v) {
     snprintf(s, sizeof(s), "Session: %u files  •  %s", m->files_transferred, tot);
     ov_draw_text(c, OV_FONT_REGULAR, 15.0f, cr.x + 22, bot_y + 162, C_SEC, s);
     ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, cr.x + 22, bot_y + 194, cr.w - 48, C_MUTED,
-                 "Leaving this tab or pressing + stops MTP cleanly (files are flushed).");
+                 "USB-C MTP stays active in background across all tabs. Press + to exit cleanly.");
     ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.5f, cr.x + 22, bot_y + 220, cr.w - 460, C_MUTED,
                  "Files in 1: Project Spider land in user:/project_spider/ — put .nro in apps/ for NAND Launcher.");
     {
@@ -397,16 +502,20 @@ static void draw_launcher(OvCanvas *c, const V2State *v) {
         ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, lx + lw / 2, ly + 180, C_SEC, "No .nro in " OV_APPS_DIR "/");
         ov_draw_text_center(c, OV_FONT_REGULAR, 14.5f, lx + lw / 2, ly + 212, C_MUTED, "Copy .nro files there via USB (OpenMTP) → 1: Project Spider (NAND) → apps");
     }
-    for (int r = 0; r < LIST_ROWS; r++) {
+    int app_step = (lh >= 456) ? ROW_H : 49;
+    int app_rows = (lh - 20) / app_step;
+    if (app_rows > LIST_ROWS) app_rows = LIST_ROWS;
+    if (app_rows < 5) app_rows = 5;
+    for (int r = 0; r < app_rows; r++) {
         int i = v->app_scroll + r;
         if (i >= v->apps.count) break;
         const OvApp *a = &v->apps.apps[i];
-        int ry = ly + 12 + r * ROW_H;
+        int ry = ly + 12 + r * app_step;
         bool sel = i == v->app_sel;
-        ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, ROW_H - 6, i, OV_LIST_APPS, 0);
+        ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, app_step - 6, i, OV_LIST_APPS, 0);
         if (sel) {
-            ov_fill_rrect(c, lx + 8, ry, lw - 16, ROW_H - 6, 9.0f, ov_rgb(0x2C, 0x40, 0x2E));
-            ov_stroke_rrect(c, lx + 8, ry, lw - 16, ROW_H - 6, 9.0f, 1.2f, ov_rgba(0x85, 0xA8, 0x76, 180));
+            ov_fill_rrect(c, lx + 8, ry, lw - 16, app_step - 6, 9.0f, ov_rgb(0x2C, 0x40, 0x2E));
+            ov_stroke_rrect(c, lx + 8, ry, lw - 16, app_step - 6, 9.0f, 1.2f, ov_rgba(0x85, 0xA8, 0x76, 180));
         }
         if (a->valid_nro) ov_icon_file(c, lx + 22, ry + 10, 28, C_CYAN, C_SEC);
         else ov_icon_file(c, lx + 22, ry + 10, 28, C_ROSE, C_SEC);
@@ -590,6 +699,12 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_ROSE);
             ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_ROSE, "[Y]  Remove Title");
             ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_Y);
+
+            by += 48;
+            ov_fill_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, ov_rgb(0x26, 0x37, 0x28));
+            ov_stroke_rrect(c, ix + 18, by, insp_w - 36, 38, 10.0f, 1.0f, C_AMBER);
+            ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, ix + insp_w / 2, by + 11, C_AMBER, "[L3]  Extras Finder");
+            ov_touch_add_key(ix + 18, by, insp_w - 36, 38, OV_KEY_L3);
         } else {
             ov_draw_text_center(c, OV_FONT_REGULAR, 13.5f, ix + insp_w / 2, ly + 180, C_MUTED, "Select an item");
         }
@@ -636,7 +751,9 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
         }
 
         ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 70, OV_LIST_NUP_DUMPS, 0);
-        int rows = 6;
+        int rows = (lh - 54) / nup_step;
+        if (rows > 6) rows = 6;
+        if (rows < 4) rows = 4;
         for (int r = 0; r < rows; r++) {
             int i = v->nup_scroll + r;
             if (i >= ns->count) break;
@@ -766,7 +883,9 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
         }
 
         ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 70, OV_LIST_HOME, 0);
-        int rows = 6;
+        int rows = (lh - 54) / nup_step;
+        if (rows > 6) rows = 6;
+        if (rows < 4) rows = 4;
         for (int r = 0; r < rows; r++) {
             int i = v->home_scroll + r;
             if (i >= ns->home_count) break;
@@ -863,6 +982,9 @@ static void draw_nup(OvCanvas *c, const V2State *v) {
             if (!ns->home[i].complete) inc_idx[inc_n++] = i;
         }
 
+        int max_inc_rows = (ly + lh - list_y - 6) / nup_step;
+        if (max_inc_rows < 3) max_inc_rows = 3;
+        if (rows > max_inc_rows) rows = max_inc_rows;
         ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 70, OV_LIST_INCOMPLETE, 0);
         for (int r = 0; r < rows; r++) {
             int k = v->inc_scroll + r;
@@ -928,7 +1050,7 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
     else px -= pill(c, px, cr.y + 14, "NO SW2 DONOR", C_ROSE) + 10;
 
     int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
-    int fwd_step = (lh >= 478) ? 62 : 58;
+    int fwd_step = (lh >= 478) ? 62 : ((lh >= 448) ? 58 : 54);
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 62, OV_LIST_FWD, 0);
     char hdr[128];
@@ -950,7 +1072,9 @@ static void draw_forwarders(OvCanvas *c, const V2State *v) {
         return;
     }
 
-    const int rows = 7;
+    int rows = (lh - 48) / fwd_step;
+    if (rows > 7) rows = 7;
+    if (rows < 5) rows = 5;
     for (int r = 0; r < rows; r++) {
         int idx = v->fwd_scroll + r;
         if (idx < 0 || idx >= fs->count) break;
@@ -1030,7 +1154,9 @@ static void draw_log(OvCanvas *c, const V2State *v) {
         p = nl + 1;
     }
 
-    const int vis = 19;
+    int vis = (lh - 68) / 22;
+    if (vis < 8) vis = 8;
+    if (vis > 19) vis = 19;
     int max_scroll = nlines > vis ? nlines - vis : 0;
     int scroll = v->log_scroll;
     if (scroll < 0) scroll = 0;
@@ -1081,7 +1207,7 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, rx + 18, cr.y + 34, hw - 36, C_MUTED, "X on SD: copy selected item to user:/project_spider/");
 
     int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
-    int file_step = (lh >= 472) ? 52 : 50;
+    int file_step = (lh >= 472) ? 52 : ((lh >= 444) ? 49 : 46);
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly + 46, lw, lh - 46, 52, OV_LIST_FILES, 0);
     bool spider = st->active_tab == TAB_USER;
@@ -1111,7 +1237,10 @@ static void draw_files(OvCanvas *c, const V2State *v) {
     snprintf(cnt, sizeof(cnt), "%d items", st->entry_count);
     ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, lx + lw - 20, ly + 18, C_MUTED, cnt);
 
-    int rows = 8;
+    int rows = (lh - 54) / file_step;
+    if (rows > 8) rows = 8;
+    if (rows < 5) rows = 5;
+    int row_box_h = (file_step >= 50) ? 46 : (file_step - 5);
     if (st->entry_count == 0) {
         ov_draw_text_center(c, OV_FONT_REGULAR, 16.0f, lx + lw / 2, ly + 220, C_MUTED, "Empty folder (or storage not mounted)");
     }
@@ -1120,10 +1249,10 @@ static void draw_files(OvCanvas *c, const V2State *v) {
         if (i >= st->entry_count) break;
         const FileEntry *e = &st->entries[i];
         int ry = ly + 50 + r * file_step;
-        ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, 46, i, OV_LIST_FILES, 0);
+        ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, row_box_h, i, OV_LIST_FILES, 0);
         if (i == st->selected) {
-            ov_fill_rrect(c, lx + 8, ry, lw - 16, 46, 9.0f, ov_rgb(0x2C, 0x40, 0x2E));
-            ov_stroke_rrect(c, lx + 8, ry, lw - 16, 46, 9.0f, 1.2f, ov_rgba(0x85, 0xA8, 0x76, 180));
+            ov_fill_rrect(c, lx + 8, ry, lw - 16, row_box_h, 9.0f, ov_rgb(0x2C, 0x40, 0x2E));
+            ov_stroke_rrect(c, lx + 8, ry, lw - 16, row_box_h, 9.0f, 1.2f, ov_rgba(0x85, 0xA8, 0x76, 180));
         }
         if (e->is_dir) ov_icon_folder(c, lx + 22, ry + 10, 26, e->is_protected ? C_AMBER : C_CYAN);
         else ov_icon_file(c, lx + 24, ry + 9, 26, C_SEC, C_MUTED);
@@ -1173,28 +1302,31 @@ static void draw_layout_wireframe(OvCanvas *c, int x, int y, int w, int h, int l
 
 static void draw_themes(OvCanvas *c, const V2State *v) {
     OvLayoutRect cr = get_content_rect();
-    int top_h = 58;
+    int top_h = 52;
     card(c, cr.x, cr.y, cr.w, top_h);
-    ov_draw_text(c, OV_FONT_BOLD, 17.5f, cr.x + 20, cr.y + 8, C_PRI, "Themes & UI Appearance");
-    char sub[180];
-    snprintf(sub, sizeof(sub), "Theme: %s  •  Layout: %s  •  Auto-saved to ui_settings.cfg",
-             ov_theme_name(ov_theme_get()), ov_layout_name((int)ov_layout_get()));
-    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, cr.x + 20, cr.y + 34, cr.w - 300, C_SEC, sub);
-    pill(c, cr.x + cr.w - 18, cr.y + 14, ov_audio_muted() ? "BGM: OFF [R3]" : "BGM: ON [R3]",
+    ov_draw_text(c, OV_FONT_BOLD, 17.5f, cr.x + 20, cr.y + 6, C_PRI, "Themes, Layouts & Music");
+    char sub[220];
+    snprintf(sub, sizeof(sub), "Theme: %s  •  Layout: %s  •  Music: %s  •  Auto-saved to ui_settings.cfg",
+             ov_theme_name(ov_theme_get()), ov_layout_name((int)ov_layout_get()),
+             ov_audio_track_name(ov_audio_get_track()));
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, cr.x + 20, cr.y + 30, cr.w - 300, C_SEC, sub);
+    pill(c, cr.x + cr.w - 18, cr.y + 11, ov_audio_muted() ? "BGM: OFF [R3]" : "BGM: ON [R3]",
          ov_audio_muted() ? C_MUTED : C_EMERALD);
     {
         int aw = 148, ah = 30;
         int ax = cr.x + cr.w - 18 - 148 - aw - 10;
-        int ay = cr.y + 14;
+        int ay = cr.y + 11;
         ov_fill_rrect(c, ax, ay, aw, ah, 15.0f, ov_rgba(0x7A, 0xC2, 0x83, 48));
         ov_stroke_rrect(c, ax, ay, aw, ah, 15.0f, 1.4f, C_EMERALD);
         ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, ax + aw / 2, ay + 7, C_EMERALD, "Arcade [L3]");
         ov_touch_add_key(ax, ay, aw, ah, OV_KEY_L3);
     }
 
-    int ly = cr.y + top_h + 12;
-    int lh = cr.h - top_h - 12;
-    int gap = 14;
+    int music_h = 112;
+    int gap = 12;
+    int ly = cr.y + top_h + 8;
+    int lh = cr.h - top_h - 8 - music_h - 8;
+    if (lh < 220) lh = 220;
     int left_w = (cr.w - gap) * 63 / 100;
     int right_w = cr.w - gap - left_w;
     int right_x = cr.x + left_w + gap;
@@ -1202,16 +1334,17 @@ static void draw_themes(OvCanvas *c, const V2State *v) {
     // ---- Section 1: Color Themes (9 themes, 3x3 grid) ----
     card(c, cr.x, ly, left_w, lh);
     bool sec0 = (v->theme_focus_sec == 0);
-    ov_draw_text(c, OV_FONT_BOLD, 15.5f, cr.x + 18, ly + 14, sec0 ? C_CYAN : C_PRI, "1. Color Themes (9)");
-    ov_draw_text_right(c, OV_FONT_REGULAR, 12.5f, cr.x + left_w - 18, ly + 16, C_MUTED,
+    ov_draw_text(c, OV_FONT_BOLD, 15.0f, cr.x + 18, ly + 8, sec0 ? C_CYAN : C_PRI, "1. Color Themes (9)");
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.0f, cr.x + left_w - 18, ly + 10, C_MUTED,
                        "Tap or D-Pad for instant live preview");
 
     int cols = 3, rows = 3;
-    int pad = 16, cgap = 10, rgap = 10;
-    int grid_y = ly + 44;
+    int pad = 14, cgap = 8, rgap = 8;
+    int grid_y = ly + 34;
     int cell_w = (left_w - pad * 2 - cgap * (cols - 1)) / cols;
-    int cell_h = (lh - 58 - rgap * (rows - 1)) / rows;
+    int cell_h = (lh - 42 - rgap * (rows - 1)) / rows;
     int cur_th = ov_theme_get();
+    bool compact = cell_h < 92;
 
     for (int i = 0; i < ov_theme_count(); i++) {
         int col_i = i % cols;
@@ -1232,38 +1365,45 @@ static void draw_themes(OvCanvas *c, const V2State *v) {
         OvThemeSwatches sw;
         ov_theme_swatches(i, &sw);
         ov_theme_set_remap(false);
-        int sx = cx + 10, sy = cy + 10, sw_w = cell_w - 20, sw_h = 34;
+        int sx = cx + 10, sy = cy + (compact ? 6 : 10);
+        int sw_w = cell_w - 20, sw_h = compact ? 22 : 34;
+        if (sw_h > cell_h - 36) sw_h = cell_h - 36;
+        if (sw_h < 12) sw_h = 12;
         ov_fill_rrect(c, sx, sy, sw_w, sw_h, 8.0f, sw.bg);
-        ov_fill_rrect(c, sx + 4, sy + 4, sw_w * 45 / 100, sw_h - 8, 5.0f, sw.card);
-        ov_fill_rrect(c, sx + sw_w - 58, sy + 6, 22, sw_h - 12, 5.0f, sw.accent);
-        ov_fill_rrect(c, sx + sw_w - 32, sy + 6, 14, sw_h - 12, 5.0f, sw.highlight);
-        ov_fill_rrect(c, sx + sw_w - 14, sy + 10, 8, sw_h - 20, 4.0f, sw.text);
+        ov_fill_rrect(c, sx + 4, sy + 3, sw_w * 45 / 100, sw_h - 6, 5.0f, sw.card);
+        ov_fill_rrect(c, sx + sw_w - 58, sy + 4, 22, sw_h - 8, 5.0f, sw.accent);
+        ov_fill_rrect(c, sx + sw_w - 32, sy + 4, 14, sw_h - 8, 5.0f, sw.highlight);
+        ov_fill_rrect(c, sx + sw_w - 14, sy + 6, 8, sw_h - 12, 4.0f, sw.text);
         ov_stroke_rrect(c, sx, sy, sw_w, sw_h, 8.0f, 1.0f, (sw.accent & 0x00FFFFFF) | 0x88000000);
         ov_theme_set_remap(true);
 
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 14.5f, cx + 12, cy + 52, cell_w - 24, C_PRI, ov_theme_name(i));
-        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, cx + 12, cy + 74, C_MUTED, ov_theme_tag(i));
+        int name_y = cy + (compact ? 30 : 52);
+        int tag_y = cy + (compact ? 48 : 74);
+        if (tag_y + 16 > cy + cell_h) tag_y = cy + cell_h - 18;
+        if (name_y + 16 > tag_y) name_y = tag_y - 18;
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, compact ? 13.0f : 14.5f, cx + 12, name_y, cell_w - 24, C_PRI, ov_theme_name(i));
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.5f, cx + 12, tag_y, cell_w - (is_act ? 78 : 24), C_MUTED, ov_theme_tag(i));
         if (is_act) {
             int aw = ov_text_width(OV_FONT_BOLD, 10.5f, "ACTIVE") + 14;
-            ov_fill_rrect(c, cx + cell_w - 10 - aw, cy + 71, aw, 20, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
-            ov_stroke_rrect(c, cx + cell_w - 10 - aw, cy + 71, aw, 20, 10.0f, 1.0f, C_EMERALD);
-            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, cx + cell_w - 10 - aw / 2, cy + 75, C_EMERALD, "ACTIVE");
+            ov_fill_rrect(c, cx + cell_w - 8 - aw, tag_y - 2, aw, 18, 9.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
+            ov_stroke_rrect(c, cx + cell_w - 8 - aw, tag_y - 2, aw, 18, 9.0f, 1.0f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, cx + cell_w - 8 - aw / 2, tag_y, C_EMERALD, "ACTIVE");
         }
     }
 
     // ---- Section 2: UI Layout (4 stacked cards) ----
     card(c, right_x, ly, right_w, lh);
     bool sec1 = (v->theme_focus_sec == 1);
-    ov_draw_text(c, OV_FONT_BOLD, 15.5f, right_x + 18, ly + 14, sec1 ? C_CYAN : C_PRI, "2. UI Layout (4)");
-    ov_draw_text_right(c, OV_FONT_REGULAR, 12.0f, right_x + right_w - 18, ly + 16, C_MUTED, "[X] Switch section");
+    ov_draw_text(c, OV_FONT_BOLD, 15.0f, right_x + 16, ly + 8, sec1 ? C_CYAN : C_PRI, "2. UI Layout (4)");
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.0f, right_x + right_w - 14, ly + 10, C_MUTED, "[X] Section");
 
-    int lpad = 14, lgap = 10;
-    int lcard_h = (lh - 58 - lgap * (OV_LAYOUT_COUNT - 1)) / OV_LAYOUT_COUNT;
+    int lpad = 12, lgap = 8;
+    int lcard_h = (lh - 40 - lgap * (OV_LAYOUT_COUNT - 1)) / OV_LAYOUT_COUNT;
     int cur_ly = (int)ov_layout_get();
 
     for (int i = 0; i < OV_LAYOUT_COUNT; i++) {
         int lx2 = right_x + lpad;
-        int ly2 = ly + 44 + i * (lcard_h + lgap);
+        int ly2 = ly + 32 + i * (lcard_h + lgap);
         int lw2 = right_w - lpad * 2;
         bool is_act = (i == cur_ly);
         bool is_sel = (sec1 && v->layout_sel == i);
@@ -1276,26 +1416,67 @@ static void draw_themes(OvCanvas *c, const V2State *v) {
                         (is_sel || is_act) ? 1.8f : 1.0f,
                         is_sel ? C_CYAN : (is_act ? C_PURPLE : C_BORDER));
 
-        int wf_w = 72, wf_h = lcard_h - 22;
-        if (wf_h > 54) wf_h = 54;
-        draw_layout_wireframe(c, lx2 + 12, ly2 + (lcard_h - wf_h) / 2, wf_w, wf_h, i, is_act || is_sel);
+        int wf_w = 64, wf_h = lcard_h - 14;
+        if (wf_h > 48) wf_h = 48;
+        if (wf_h < 18) wf_h = 18;
+        draw_layout_wireframe(c, lx2 + 10, ly2 + (lcard_h - wf_h) / 2, wf_w, wf_h, i, is_act || is_sel);
 
-        int tx = lx2 + 12 + wf_w + 14;
-        int tw = lw2 - wf_w - 38;
-        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, tx, ly2 + 14, tw - 62, C_PRI, ov_layout_name(i));
+        int tx = lx2 + 10 + wf_w + 10;
+        int tw = lw2 - wf_w - 30;
+        int name_y = ly2 + (lcard_h >= 70 ? 10 : 6);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 14.0f, tx, name_y, tw - 58, C_PRI, ov_layout_name(i));
         if (is_act) {
             int aw = ov_text_width(OV_FONT_BOLD, 10.5f, "ACTIVE") + 14;
-            ov_fill_rrect(c, lx2 + lw2 - 12 - aw, ly2 + 13, aw, 20, 10.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
-            ov_stroke_rrect(c, lx2 + lw2 - 12 - aw, ly2 + 13, aw, 20, 10.0f, 1.0f, C_EMERALD);
-            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, lx2 + lw2 - 12 - aw / 2, ly2 + 17, C_EMERALD, "ACTIVE");
+            ov_fill_rrect(c, lx2 + lw2 - 8 - aw, name_y, aw, 18, 9.0f, ov_rgba(0x7A, 0xC2, 0x83, 50));
+            ov_stroke_rrect(c, lx2 + lw2 - 8 - aw, name_y, aw, 18, 9.0f, 1.0f, C_EMERALD);
+            ov_draw_text_center(c, OV_FONT_BOLD, 10.5f, lx2 + lw2 - 8 - aw / 2, name_y + 2, C_EMERALD, "ACTIVE");
         }
-        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, tx, ly2 + 40, tw, C_SEC, ov_layout_desc(i));
-        if (lcard_h >= 82) {
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.5f, tx, name_y + 20, tw, C_SEC, ov_layout_desc(i));
+        if (lcard_h >= 78) {
             const char *hint = (i == 0) ? "Original OunceVault layout"
                              : (i == 1) ? "Adds right-side Quick Inspector on Games"
                              : (i == 2) ? "Permanent vertical tab rail + telemetry"
                                         : "Large touch targets on floating bottom dock";
-            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.5f, tx, ly2 + 60, tw, C_MUTED, hint);
+            ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.0f, tx, name_y + 38, tw, C_MUTED, hint);
+        }
+    }
+
+    // ---- Section 3: Music (5 tracks) ----
+    int my = ly + lh + 8;
+    int mh = cr.y + cr.h - my;
+    card(c, cr.x, my, cr.w, mh);
+    bool sec2 = (v->theme_focus_sec == 2);
+    ov_draw_text(c, OV_FONT_BOLD, 15.0f, cr.x + 16, my + 6, sec2 ? C_CYAN : C_PRI, "3. Music (5 tracks)");
+    const char *mnote = ov_audio_custom_bgm_active()
+        ? "Custom bgm.wav is playing  •  tap a track to use a built-in one"
+        : "Left / Right live preview  •  R3 mute";
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.0f, cr.x + cr.w - 16, my + 8, C_MUTED, mnote);
+
+    int mpad = 12, mgap = 8;
+    int mw = (cr.w - mpad * 2 - mgap * (OV_BGM_COUNT - 1)) / OV_BGM_COUNT;
+    int mcard_y = my + 28;
+    int mcard_h = mh - 36;
+    if (mcard_h < 40) mcard_h = 40;
+    int cur_bgm = ov_audio_get_track();
+    bool wav_on = ov_audio_custom_bgm_active();
+
+    for (int i = 0; i < OV_BGM_COUNT; i++) {
+        int mx = cr.x + mpad + i * (mw + mgap);
+        bool is_act = (!wav_on && i == cur_bgm);
+        bool is_sel = (sec2 && v->bgm_sel == i);
+        ov_touch_add(OV_HIT_ROW, mx, mcard_y, mw, mcard_h, i, OV_LIST_BGM, 0);
+        ov_fill_rrect(c, mx, mcard_y, mw, mcard_h, 10.0f,
+                      is_sel ? ov_rgb(0x2C, 0x40, 0x2E) : ov_rgb(0x17, 0x22, 0x19));
+        ov_stroke_rrect(c, mx, mcard_y, mw, mcard_h, 10.0f,
+                        (is_sel || is_act) ? 1.8f : 1.0f,
+                        is_sel ? C_CYAN : (is_act ? C_PURPLE : C_BORDER));
+        char num[8];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        ov_draw_text(c, OV_FONT_BOLD, 12.0f, mx + 10, mcard_y + 6, C_MUTED, num);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 13.5f, mx + 26, mcard_y + 5, mw - 36, C_PRI, ov_audio_track_name(i));
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 11.5f, mx + 10, mcard_y + 28, mw - 20, C_SEC, ov_audio_track_tag(i));
+        if (is_act && mcard_h >= 62) {
+            ov_draw_text(c, OV_FONT_BOLD, 10.5f, mx + 10, mcard_y + mcard_h - 20, C_EMERALD, "ACTIVE");
         }
     }
 }
@@ -1329,6 +1510,7 @@ static void footer(OvCanvas *c, const V2State *v) {
     switch (v->tab) {
     case V2_TAB_USB:
         if (!v->usb_running) x = btn(c, x, y, "X", "Start MTP");
+        else if (!(v->fs.mtp.transferring || v->fs.mtp.stream_finalizing)) x = btn(c, x, y, "X", "Stop MTP");
         if (v->usb_running && (v->fs.mtp.transferring || v->fs.mtp.stream_finalizing)) {
             x = btn(c, x, y, "Y", "Play Arcade");
         } else {
@@ -1351,6 +1533,7 @@ static void footer(OvCanvas *c, const V2State *v) {
             x = btn(c, x, y, "Y", "Remove");
             x = btn(c, x, y, "ZL", "Blacklist");
             x = btn(c, x, y, "X", "View");
+            x = btn(c, x, y, "L3", "Extras");
         } else {
             x = btn(c, x, y, "A/Y", "Clean Up Selected");
             if (v->nup.journal_pending) x = btn(c, x, y, "ZL", "Clear Journal");
@@ -2002,7 +2185,11 @@ static void draw_install_mods(OvCanvas *c, const V2State *v, int lx, int ly, int
         int idx = mi->scroll + r;
         if (idx < 0 || idx >= mi->count) break;
         const OvStagedMod *m = &mi->items[idx];
-        int ry = ly + 44 + r * ((get_content_rect().h - 70 >= 478) ? 62 : 58);
+        int im_lh = get_content_rect().h - 70;
+        int im_step = (im_lh >= 478) ? 62 : ((im_lh >= 448) ? 58 : 54);
+        int im_rows = (im_lh - 48) / im_step;
+        if (r >= im_rows) break;
+        int ry = ly + 44 + r * im_step;
         bool sel = (idx == mi->sel);
         ov_touch_add(OV_HIT_ROW, lx + 12, ry, lw - 24, 54, idx, OV_LIST_MODINST, 0);
         if (sel) {
@@ -2186,7 +2373,10 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
     }
 
     int lx = cr.x, ly = cr.y + top_h + 12, lw = cr.w, lh = cr.h - top_h - 12;
-    int kh_step = (lh >= 478) ? 62 : 58;
+    int kh_step = (lh >= 478) ? 62 : ((lh >= 448) ? 58 : 54);
+    int kh_rows = (lh - 48) / kh_step;
+    if (kh_rows > 7) kh_rows = 7;
+    if (kh_rows < 5) kh_rows = 5;
     card(c, lx, ly, lw, lh);
     ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 62, sv == 2 ? OV_LIST_MODINST : (sv == 1 ? OV_LIST_KH_MODS : OV_LIST_KH_PLUGINS), 0);
 
@@ -2199,7 +2389,7 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
             ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, lx + lw / 2, ly + 210, C_AMBER, "No plugins found in sdmc:/kaihen/plugins/");
             return;
         }
-        for (int r = 0; r < 7; r++) {
+        for (int r = 0; r < kh_rows; r++) {
             int idx = kh->plugin_scroll + r;
             if (idx < 0 || idx >= kh->plugin_count) break;
             const OvKhPlugin *pl = &kh->plugins[idx];
@@ -2236,7 +2426,7 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
             ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, lx + lw / 2, ly + 210, C_AMBER, "No entries in sdmc:/kaihen/contents/");
             return;
         }
-        for (int r = 0; r < 7; r++) {
+        for (int r = 0; r < kh_rows; r++) {
             int idx = kh->mod_scroll + r;
             if (idx < 0 || idx >= kh->mod_count) break;
             const OvKhMod *m = &kh->mods[idx];
@@ -2681,6 +2871,191 @@ static void modal_confirm_kaihen_crit(OvCanvas *c, const V2State *v) {
     btn(c, bx + 14, y + h - 48, "B", "Cancel");
 }
 
+
+// ---------------- Per-game Extras Finder modal ----------------
+static uint32_t extras_kind_color(OvExtraKind k) {
+    switch (k) {
+    case OV_EXTRA_UPDATE: return C_CYAN;
+    case OV_EXTRA_DLC:    return C_PURPLE;
+    case OV_EXTRA_MOD:    return C_EMERALD;
+    case OV_EXTRA_SAVE:   return C_AMBER;
+    case OV_EXTRA_COVER:  return C_ROSE;
+    default:              return C_SEC;
+    }
+}
+
+static int extras_vis_count_ui(const V2State *v) {
+    if (v->extras_filter <= 0) return v->extras.count;
+    int k = v->extras_filter - 1;
+    return (k < OV_EXTRA_KIND_COUNT) ? v->extras.counts[k] : 0;
+}
+
+static int extras_item_for_vis(const V2State *v, int vis) {
+    if (vis < 0) return -1;
+    int n = 0;
+    for (int i = 0; i < v->extras.count; i++) {
+        if (v->extras_filter > 0 && (int)v->extras.items[i].kind != v->extras_filter - 1) continue;
+        if (n == vis) return i;
+        n++;
+    }
+    return -1;
+}
+
+static const char *extras_action_label(const OvExtraItem *it) {
+    switch (it->kind) {
+    case OV_EXTRA_UPDATE: return "[A] Install Update";
+    case OV_EXTRA_DLC:    return "[A] Install DLC";
+    case OV_EXTRA_MOD:    return it->can_toggle ? (it->disabled ? "[A] Enable Mod" : "[A] Disable Mod") : "[A] Show Info";
+    case OV_EXTRA_SAVE:   return "[A] Save Manager";
+    case OV_EXTRA_COVER:  return "[A] Cover Picker";
+    default:              return "[A]";
+    }
+}
+
+static void modal_extras(OvCanvas *c, const V2State *v) {
+    touch_modal_begin(true);
+    dim(c);
+    int w = 1120, h = 612, x = (OV_SCREEN_W - w) / 2, y = (OV_SCREEN_H - h) / 2;
+    card(c, x, y, w, h);
+    touch_modal_panel(x, y, w, h);
+
+    const OvExtrasResult *ex = &v->extras;
+    ov_draw_text(c, OV_FONT_BOLD, 21.0f, x + 28, y + 16, C_CYAN, "Extras Finder");
+    char sub[220];
+    snprintf(sub, sizeof(sub), "%s", ex->name[0] ? ex->name : "HOME title");
+    int exw = ov_text_width(OV_FONT_BOLD, 21.0f, "Extras Finder");
+    ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, x + 28 + exw + 18, y + 19, 520, C_PRI, sub);
+    char tid[96];
+    snprintf(tid, sizeof(tid), "Base TID %016llX   offline: SD + NAND", (unsigned long long)ex->base_tid);
+    ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, x + w - 28, y + 22, C_SEC, tid);
+    ov_fill_rect(c, x + 28, y + 52, w - 56, 1, C_BORDER);
+
+    // Category chips (touch = filter)
+    static const char *const chip_names[6] = { "All", "Updates", "DLC", "Mods", "Saves", "Covers" };
+    int cx = x + 28, cy = y + 62;
+    for (int k = 0; k < 6; k++) {
+        int cnt = (k == 0) ? ex->count : ex->counts[k - 1];
+        char lbl[40];
+        snprintf(lbl, sizeof(lbl), "%s (%d)", chip_names[k], cnt);
+        int cw = ov_text_width(OV_FONT_BOLD, 13.5f, lbl) + 30;
+        bool act = (v->extras_filter == k);
+        uint32_t col = (k == 0) ? C_PRI : extras_kind_color((OvExtraKind)(k - 1));
+        ov_fill_rrect(c, cx, cy, cw, 32, 9.0f, act ? ((col & 0x00FFFFFF) | 0x38000000) : ov_rgb(0x17, 0x22, 0x19));
+        ov_stroke_rrect(c, cx, cy, cw, 32, 9.0f, act ? 1.5f : 1.0f, act ? col : C_BORDER);
+        ov_draw_text_center(c, OV_FONT_BOLD, 13.5f, cx + cw / 2, cy + 8, act ? C_PRI : C_SEC, lbl);
+        ov_touch_add(OV_HIT_SUBTAB, cx, cy, cw, 32, k, OV_SUB_EXTRAS, 0);
+        cx += cw + 10;
+    }
+    ov_draw_text_right(c, OV_FONT_REGULAR, 12.5f, x + w - 28, cy + 9, C_MUTED, "< / >  filter");
+
+    // List
+    int lx = x + 20, ly = y + 106, lw = w - 40, lh = 6 * 66 + 8;
+    ov_touch_add(OV_HIT_SCROLL, lx, ly, lw, lh, 66, OV_LIST_EXTRAS, 0);
+    int vis_n = extras_vis_count_ui(v);
+    if (vis_n == 0) {
+        ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, x + w / 2, ly + 150, C_PRI,
+                            v->extras_filter == 0 ? "Nothing found locally for this game"
+                                                  : "Nothing in this category");
+        ov_draw_text_center(c, OV_FONT_REGULAR, 14.0f, x + w / 2, ly + 186, C_SEC,
+                            "Looked on sdmc:/ and user:/project_spider/ for updates, DLC, mods, saves and covers.");
+        ov_draw_text_center(c, OV_FONT_REGULAR, 14.0f, x + w / 2, ly + 212, C_MUTED,
+                            "Files are matched by the game's TitleID (or its name for saves and covers).");
+    }
+    for (int r = 0; r < 6; r++) {
+        int vis = v->extras_scroll + r;
+        if (vis >= vis_n) break;
+        int ii = extras_item_for_vis(v, vis);
+        if (ii < 0) break;
+        const OvExtraItem *it = &ex->items[ii];
+        int ry = ly + 4 + r * 66;
+        bool sel = (vis == v->extras_sel);
+        uint32_t kc = extras_kind_color(it->kind);
+        ov_touch_add(OV_HIT_ROW, lx + 8, ry, lw - 16, 60, vis, OV_LIST_EXTRAS, 0);
+        if (sel) {
+            ov_fill_rrect(c, lx + 8, ry, lw - 16, 60, 10.0f, ov_rgb(0x2C, 0x40, 0x2E));
+            ov_stroke_rrect(c, lx + 8, ry, lw - 16, 60, 10.0f, 1.4f, (kc & 0x00FFFFFF) | 0xCC000000);
+            ov_fill_rrect(c, lx + 12, ry + 10, 4, 40, 2.0f, kc);
+        } else {
+            ov_fill_rrect(c, lx + 8, ry, lw - 16, 60, 10.0f, ov_rgba(255, 255, 255, 6));
+        }
+        ov_fill_rrect(c, lx + 26, ry + 15, 84, 30, 7.0f, (kc & 0x00FFFFFF) | 0x24000000);
+        ov_stroke_rrect(c, lx + 26, ry + 15, 84, 30, 7.0f, 1.0f, (kc & 0x00FFFFFF) | 0xAA000000);
+        ov_draw_text_center(c, OV_FONT_BOLD, 12.0f, lx + 68, ry + 22, kc, ov_extras_kind_label(it->kind));
+
+        char sz[40];
+        ov_format_bytes(it->size, sz, sizeof(sz));
+        char right[96];
+        snprintf(right, sizeof(right), "%s%s", it->size_partial ? ">" : "", sz);
+        int rw = ov_text_width(OV_FONT_BOLD, 13.0f, right);
+        int note_w = it->note[0] ? ov_text_width(OV_FONT_BOLD, 12.5f, it->note) + 18 : 0;
+        int right_edge = lx + lw - 26;
+        ov_draw_text_right(c, OV_FONT_BOLD, 13.0f, right_edge, ry + 9, C_SEC, right);
+        if (it->note[0]) {
+            uint32_t nc = (it->kind == OV_EXTRA_MOD && it->is_dir) ? (it->disabled ? C_AMBER : C_EMERALD) : C_SEC;
+            ov_draw_text_right(c, OV_FONT_BOLD, 12.5f, right_edge, ry + 33, nc, it->note);
+        }
+        int reserve = (rw > note_w ? rw : note_w) + 30;
+        int tx = lx + 124;
+        int avail = (lx + lw - 26 - reserve) - tx;
+        if (avail < 200) avail = 200;
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 15.0f, tx, ry + 8, avail, C_PRI, it->name);
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.0f, tx, ry + 33, avail, C_SEC, it->path);
+    }
+
+    // Status line + buttons
+    int sy = y + h - 84;
+    char st[200];
+    int sel_ii = extras_item_for_vis(v, v->extras_sel);
+    if (sel_ii >= 0) {
+        snprintf(st, sizeof(st), "%d item%s%s   •   selected: %s", vis_n, vis_n == 1 ? "" : "s",
+                 ex->truncated ? " (list capped at 64)" : "", extras_action_label(&ex->items[sel_ii]));
+    } else {
+        snprintf(st, sizeof(st), "0 items%s", ex->truncated ? " (list capped at 64)" : "");
+    }
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 13.0f, x + 28, sy, w - 56, C_MUTED, st);
+
+    int bx = x + 28, by = y + h - 48;
+    if (sel_ii >= 0) {
+        bx = btn(c, bx, by, "A", extras_action_label(&ex->items[sel_ii]) + 4);
+        bx += 10;
+        bx = btn(c, bx, by, "X", "Full Path");
+        bx += 10;
+    }
+    bx = btn(c, bx, by, "Y", "Rescan");
+    bx += 10;
+    btn(c, bx, by, "B", "Close");
+
+    // Full path / info page
+    if (v->extras_info && sel_ii >= 0) {
+        const OvExtraItem *it = &ex->items[sel_ii];
+        int iw = 980, ih = 300, ix = (OV_SCREEN_W - iw) / 2, iy = (OV_SCREEN_H - ih) / 2;
+        ov_fill_rect(c, 0, 0, OV_SCREEN_W, OV_SCREEN_H, ov_rgba(0x0C, 0x14, 0x0E, 150));
+        card(c, ix, iy, iw, ih);
+        touch_modal_panel(ix, iy, iw, ih);
+        char t[64];
+        snprintf(t, sizeof(t), "%s details", ov_extras_kind_label(it->kind));
+        ov_draw_text(c, OV_FONT_BOLD, 20.0f, ix + 28, iy + 20, extras_kind_color(it->kind), t);
+        ov_draw_text_ellipsis(c, OV_FONT_BOLD, 16.0f, ix + 28, iy + 62, iw - 56, C_PRI, it->name);
+        ov_draw_text(c, OV_FONT_REGULAR, 13.0f, ix + 28, iy + 100, C_MUTED, "Full path");
+        // Wrap long paths onto two lines.
+        char l1[120], l2[400];
+        snprintf(l1, sizeof(l1), "%.100s", it->path);
+        snprintf(l2, sizeof(l2), "%s", strlen(it->path) > 100 ? it->path + 100 : "");
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, ix + 28, iy + 122, iw - 56, C_SEC, l1);
+        if (l2[0]) ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, ix + 28, iy + 144, iw - 56, C_SEC, l2);
+        char sz[40], info[200];
+        ov_format_bytes(it->size, sz, sizeof(sz));
+        snprintf(info, sizeof(info), "Size: %s%s    Type: %s    Status: %s", it->size_partial ? ">" : "", sz,
+                 it->is_dir ? "folder" : "file", it->note[0] ? it->note : "-");
+        ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 14.0f, ix + 28, iy + 180, iw - 56, C_SEC, info);
+        if (it->tid) {
+            snprintf(info, sizeof(info), "TitleID in name: %016llX", (unsigned long long)it->tid);
+            ov_draw_text(c, OV_FONT_REGULAR, 14.0f, ix + 28, iy + 204, C_SEC, info);
+        }
+        btn(c, ix + 28, iy + ih - 46, "B", "Back");
+    }
+}
+
 void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     ov_touch_begin_frame();
     OvCanvas canvas = { .pixels = fb_pixels, .width = OV_SCREEN_W, .height = OV_SCREEN_H, .stride_px = stride_px };
@@ -2688,7 +3063,9 @@ void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     ov_draw_damask_bg(c);
     ov_draw_glow(c, 220.0f, 40.0f, 460.0f, 180.0f, ov_rgb(0x6E, 0x8F, 0x63), 0.06f);
     ov_draw_glow(c, 1080.0f, 60.0f, 380.0f, 160.0f, ov_rgb(0xC8, 0xB5, 0x7A), 0.04f);
+    g_bg_banner_on = usb_bg_banner_active(v);
     header(c, v);
+    draw_usb_bg_banner(c, v);
     switch (v->tab) {
     case V2_TAB_USB: draw_usb(c, v); break;
     case V2_TAB_NUP: draw_nup(c, v); break;
@@ -2721,6 +3098,7 @@ void ov_v2_render(uint32_t *fb_pixels, int stride_px, const V2State *v) {
     case V2_MODAL_MOD_PICK: modal_mod_pick(c, v); break;
     case V2_MODAL_MOD_POST: modal_mod_post(c, v); break;
     case V2_MODAL_CONFIRM_MOD_UNINSTALL: modal_confirm_mod_uninstall(c, v); break;
+    case V2_MODAL_EXTRAS: modal_extras(c, v); break;
     default: break;
     }
 

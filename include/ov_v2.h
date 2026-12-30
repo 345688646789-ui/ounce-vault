@@ -10,6 +10,7 @@
 #include "ov_types.h"
 #include "ov_move.h"
 #include "ov_arcade.h"
+#include "ov_extras.h"
 
 typedef enum {
     V2_TAB_USB = 0,
@@ -43,6 +44,7 @@ typedef enum {
     V2_MODAL_CONFIRM_MOD_UNINSTALL,
     V2_MODAL_CONFIRM_USER_ROOT,
     V2_MODAL_CONFIRM_USER_ROOT_USB,
+    V2_MODAL_EXTRAS,          // Per-game Extras Finder (HOME)
 } V2Modal;
 
 typedef struct {
@@ -58,7 +60,8 @@ typedef struct {
     int  home_sel, home_scroll;
     int  inc_sel, inc_scroll;
     int  log_scroll;
-    int  theme_focus_sec; // 0 = Color Themes, 1 = UI Layout
+    int  theme_focus_sec; // 0 = Color Themes, 1 = UI Layout, 2 = Music
+    int  bgm_sel;
     int  theme_sel;
     int  layout_sel;
     int  pending_remove_home_idx;
@@ -136,6 +139,15 @@ typedef struct {
     char             arcade_install_title[128];
     OvArcadeState    arcade;
     OvArcadeProgress arcade_prog;
+
+    // Per-game Extras Finder (Games -> HOME, [L3] / touch "Extras")
+    OvExtrasResult   extras;
+    int              extras_filter;   // 0 = All, 1..5 = OV_EXTRA_* + 1
+    int              extras_sel;      // index within the filtered view
+    int              extras_scroll;
+    int              extras_home_idx; // HOME entry the finder was opened for
+    bool             extras_info;     // showing the full path / info page for the selected item
+    bool             extras_return;   // reopen the finder after the install confirm / cover / saves modal closes
 
     ToastState toast;
     uint32_t   frame_counter;

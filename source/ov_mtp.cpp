@@ -1971,6 +1971,14 @@ bool ov_mtp_is_stream_busy(void) {
     return busy;
 }
 
+bool ov_mtp_is_busy(void) {
+    if (!g_mtp_running) return false;
+    mutexLock(&g_mtp_mutex);
+    bool busy = g_stream_active || g_mtp_shared.stream_finalizing || g_mtp_shared.transferring;
+    mutexUnlock(&g_mtp_mutex);
+    return busy;
+}
+
 
 void ov_mtp_set_root_user_enabled(bool enabled) {
     g_root_user_usb = enabled;

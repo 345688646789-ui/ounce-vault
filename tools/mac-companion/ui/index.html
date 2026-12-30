@@ -334,7 +334,7 @@
               <button type="button" id="directTargetSd" data-target="sd" role="radio" aria-checked="false">SD-карта (HOME)</button>
             </div>
             <span class="direct-target-space" id="directTargetSpace"></span>
-            <span class="drop-hint">или перетащите .nup/.nsp/.nsz/.xci/.xcz сюда</span>
+            <span class="drop-hint">или перетащите игры / папку (База + Update + DLC) сюда</span>
           </div>
           <button id="btnUpload" class="primary" onclick="uploadSelected()" disabled>Загрузить на Switch →</button>
         </div>
@@ -918,7 +918,11 @@ function renderSwList() {
 
 async function uploadSelected() { await uploadPaths([...macSelected]); }
 async function directInstallSelected() {
-  const paths = [...macSelected].filter(p => /\.(nup|nsp|nsz|xci|xcz)$/i.test(p));
+  const entryMap = new Map(macEntries.map(function(e) { return [e.path, e]; }));
+  const paths = [...macSelected].filter(function(p) {
+    const e = entryMap.get(p);
+    return (e && e.is_dir) || /\.(nup|nsp|nsz|xci|xcz)$/i.test(p);
+  });
   if (!swConnected || !paths.length) return;
   if (directTargetStorageId() === null) {
     showBanner(directTarget === "sd"
@@ -926,14 +930,7 @@ async function directInstallSelected() {
       : "Хранилище Direct NUP Install не найдено. Обновите OunceVault на Switch 2.", "err");
     return;
   }
-  try {
-    await api("/api/direct-install", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ local_paths: paths, target: directTarget }),
-    });
-    showBanner("Запущена прямая установка игры в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
-  } catch (e) { showBanner(e.message, "err"); }
+  await directInstallPaths(paths);
 }
 async function uploadPaths(paths) {
   if (!swConnected || swStorageId === null || !paths.length) return;
@@ -1477,10 +1474,14 @@ function setupExternalDrop() {
     clearDropHighlights();
     try {
       const paths = JSON.parse(ev.dataTransfer.getData("text/plain") || "[]");
-      const nups = (Array.isArray(paths) ? paths : []).filter(function(p) { return /\.(nup|nsp|nsz|xci|xcz)$/i.test(p); });
+      const entryMap = new Map(macEntries.map(function(e) { return [e.path, e]; }));
+      const candidates = (Array.isArray(paths) ? paths : []).filter(function(p) {
+        const e = entryMap.get(p);
+        return (e && e.is_dir) || /\.(nup|nsp|nsz|xci|xcz)$/i.test(p);
+      });
       if (!swConnected) { showBanner("Switch 2 не подключён.", "err"); return; }
-      if (!nups.length) { showBanner("Direct Install принимает файлы .nup, .nsp, .nsz, .xci, .xcz.", "err"); return; }
-      directInstallPaths(nups);
+      if (!candidates.length) { showBanner("Direct Install принимает игры (.nup/.nsp/.nsz/.xci/.xcz) или папку с игрой.", "err"); return; }
+      directInstallPaths(candidates);
     } catch (_) {}
   });
 }
@@ -1509,7 +1510,7 @@ async function walkEntry(entry, prefix, out) {
     out.dirs.push(here);
     const kids = await readAllDirEntries(entry.createReader());
     for (const k of kids) {
-      if (k.name === ".DS_Store") continue;
+      if (!k.name || k.name.startsWith(".") || k.name.toLowerCase() === "__macosx") continue;
       await walkEntry(k, here, out);
     }
   }
@@ -1564,6 +1565,43 @@ async function collectDroppedItems(snap) {
   return fallback();
 }
 
+function ovClassifyDroppedGame(item) {
+  const name = (item.file && item.file.name) ? item.file.name : "";
+  const stem = name.replace(/\.[^.]+$/, "");
+  const dirs = Array.isArray(item.dir) ? item.dir : [];
+  const inDlcDir = dirs.some(function(d) { return /(?:^|[^a-z0-9])(dlc|dlcs|aoc|addon|addons|add-on)(?:$|[^a-z0-9])/i.test(d); });
+  const inUpdDir = dirs.some(function(d) { return /(?:^|[^a-z0-9])(upd|update|updates|patch|patches)(?:$|[^a-z0-9])/i.test(d); });
+  const hasDlcTag = /\[dlc\]|\[aoc\]|(?:^|[^a-z0-9])dlc(?:$|[^a-z0-9])/i.test(stem);
+  const hasUpdTag = /\[upd(?:ate)?\]|\[patch\]|(?:^|[^a-z0-9])(upd|update|patch)(?:$|[^a-z0-9])/i.test(stem);
+  const tidM = name.match(/[\[\(]([0-9a-fA-F]{16})[\]\)]/) || name.match(/(?:^|[^0-9a-fA-F])(01[0-9a-fA-F]{14})(?:$|[^0-9a-fA-F])/);
+  const tidHex = tidM ? tidM[1].toUpperCase() : "";
+  const tidLow = tidHex ? parseInt(tidHex.slice(-3), 16) : null;
+  const verM = stem.match(/[\[\(]\s*v(\d+)\s*[\]\)]/i) || stem.match(/(?:^|[\s._\-])v(\d+)(?:$|[\s._\-])/i);
+  const ver = verM ? parseInt(verM[1], 10) : null;
+  const isNup = /\.nup$/i.test(name);
+  let phase = 0;
+  if (inDlcDir || hasDlcTag || (tidLow !== null && tidLow !== 0 && tidLow !== 0x800)) phase = 2;
+  else if (tidLow === 0x800 || inUpdDir || hasUpdTag || (!isNup && ver !== null && ver > 0)) phase = 1;
+  return { phase: phase, ver: ver || 0, size: (item.file && item.file.size) || 0, name: name };
+}
+
+function ovSortDroppedGames(list) {
+  return list.slice().sort(function(a, b) {
+    const ca = ovClassifyDroppedGame(a);
+    const cb = ovClassifyDroppedGame(b);
+    if (ca.phase !== cb.phase) return ca.phase - cb.phase;
+    if (ca.phase === 0) {
+      if (cb.size !== ca.size) return cb.size - ca.size;
+      return ca.name.localeCompare(cb.name, undefined, { numeric: true, sensitivity: "base" });
+    }
+    if (ca.phase === 1) {
+      if (ca.ver !== cb.ver) return ca.ver - cb.ver;
+      return ca.name.localeCompare(cb.name, undefined, { numeric: true, sensitivity: "base" });
+    }
+    return ca.name.localeCompare(cb.name, undefined, { numeric: true, sensitivity: "base" });
+  });
+}
+
 async function handleExternalDrop(snap, target) {
   let items;
   try {
@@ -1586,8 +1624,12 @@ async function handleExternalDrop(snap, target) {
   }
 
   if (target === "direct") {
-    const nups = items.files.filter(function(x) { return /\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name); });
-    const others = items.files.filter(function(x) { return !/\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name); });
+    const nups = ovSortDroppedGames(items.files.filter(function(x) {
+      return x.file && x.file.name && !x.file.name.startsWith(".") && /\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name);
+    }));
+    const others = items.files.filter(function(x) {
+      return !(x.file && x.file.name && !x.file.name.startsWith(".") && /\.(nup|nsp|nsz|xci|xcz)$/i.test(x.file.name));
+    });
     if (nups.length && directTargetStorageId() !== null) {
       await streamDroppedFiles({ files: nups, dirs: [] }, true);
       if (others.length || items.dirs.length) {
@@ -1694,13 +1736,27 @@ async function streamDroppedFiles(items, direct) {
 
 async function directInstallPaths(paths) {
   try {
-    await api("/api/direct-install", {
+    const res = await api("/api/direct-install", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ local_paths: paths, target: directTarget }),
     });
-    showBanner("Запущена прямая установка игры в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
-  } catch (e) { showBanner(e.message, "err"); }
+    if (res && res.bundle && res.queued > 1) {
+      const c = res.counts || {};
+      const parts = [];
+      if (c.base) parts.push(c.base + " Base");
+      if (c.update) parts.push(c.update + " Update");
+      if (c.dlc) parts.push(c.dlc + " DLC");
+      showBanner(
+        "Запущена пакетная Direct Install → " + directTargetLabel(directTarget) +
+        ": " + res.queued + " файл(ов)" + (parts.length ? (" (" + parts.join(", ") + ")") : "") + "...",
+        "ok"
+      );
+    } else {
+      showBanner("Запущена прямая установка игры в HOME → " + directTargetLabel(directTarget) + " (без промежуточной копии)...", "ok");
+    }
+    return res;
+  } catch (e) { showBanner(e.message, "err"); return null; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1768,19 +1824,44 @@ window.__ovNativeDrop = function(paths, clientX, clientY, forceDirectInstall) {
   }
 
   const nups = list.filter(ovNativeIsNup);
+  const nonNups = list.filter(function(p) { return !ovNativeIsNup(p); });
   const wantsDirect = !!forceDirectInstall || ovNativePointInDirectZone(Number(clientX), Number(clientY));
-  if (wantsDirect && nups.length) {
+  if (wantsDirect) {
     if (directTargetStorageId() !== null) {
-      const rest = list.filter(function(p) { return !ovNativeIsNup(p); });
-      const jobs = [directInstallPaths(nups)];
-      if (rest.length) jobs.push(uploadPaths(rest));
-      return Promise.all(jobs).then(function() {
-        return { action: "direct-install", paths: nups, uploaded: rest };
+      if (nonNups.length === 0 && nups.length > 0) {
+        return Promise.resolve(directInstallPaths(nups)).then(function(res) {
+          return { action: "direct-install", paths: nups, uploaded: [], bundle: !!(res && res.bundle) };
+        });
+      }
+      // Might contain game folders (e.g. Base + Update + DLC) or unrelated files.
+      return api("/api/direct-install/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ local_paths: list }),
+      }).then(function(info) {
+        if (info && info.game_count > 0) {
+          const directSrc = (info.direct_source_paths && info.direct_source_paths.length) ? info.direct_source_paths : list;
+          const rest = info.other_paths || [];
+          const jobs = [directInstallPaths(directSrc)];
+          if (rest.length) jobs.push(uploadPaths(rest));
+          return Promise.all(jobs).then(function() {
+            return { action: "direct-install", paths: directSrc, uploaded: rest, game_count: info.game_count, counts: info.counts };
+          });
+        }
+        return Promise.resolve(uploadPaths(list)).then(function() {
+          return { action: "upload", paths: list };
+        });
+      }).catch(function() {
+        return Promise.resolve(uploadPaths(list)).then(function() {
+          return { action: "upload", paths: list };
+        });
       });
     }
-    showBanner(directTarget === "sd"
-      ? "На Switch 2 не найдено хранилище Direct NUP → SD Card — .nup загружается в открытую папку. Обновите OunceVault_v2b.nro или выберите NAND."
-      : "Хранилище Direct NUP Install не найдено — .nup загружается в открытую папку.", "err");
+    if (nups.length) {
+      showBanner(directTarget === "sd"
+        ? "На Switch 2 не найдено хранилище Direct NUP → SD Card — .nup загружается в открытую папку. Обновите OunceVault_v2b.nro или выберите NAND."
+        : "Хранилище Direct NUP Install не найдено — .nup загружается в открытую папку.", "err");
+    }
   }
 
   // Anywhere else (or no .nup): upload straight into the currently open Switch 2 folder.
@@ -1903,7 +1984,11 @@ function updateButtons() {
   const btnUp = document.getElementById("btnUpload");
   btnUp.disabled = !(swConnected && macSelected.size > 0);
   btnUp.textContent = macSelected.size > 1 ? ("Загрузить на Switch (" + macSelected.size + ") →") : "Загрузить на Switch →";
-  const hasNup = [...macSelected].some(p => /\.(nup|nsp|nsz|xci|xcz)$/i.test(p));
+  const macMap = new Map(macEntries.map(function(e) { return [e.path, e]; }));
+  const hasNup = [...macSelected].some(function(p) {
+    const e = macMap.get(p);
+    return (e && e.is_dir) || /\.(nup|nsp|nsz|xci|xcz)$/i.test(p);
+  });
   const btnDi = document.getElementById("btnDirectInstall");
   if (btnDi) btnDi.disabled = !(swConnected && directTargetStorageId() !== null && hasNup);
   const btnBk = document.getElementById("btnBackupSd");
@@ -1975,7 +2060,7 @@ function applyStatus(st) {
   } else if (xf.active) {
     wasTransferActive = true;
     const pct = xf.total_bytes > 0 ? Math.min(100, (xf.bytes_done * 100) / xf.total_bytes) : 0;
-    const arrow = (xf.direction === "download" || xf.direction === "download_dir") ? "← Скачивание" : "→ Загрузка";
+    const arrow = (xf.direction === "download" || xf.direction === "download_dir") ? "← Скачивание" : (xf.direction === "direct_bundle" ? "⚡ Direct Install" : "→ Загрузка");
     const q = xf.queue_len ? (" (+" + xf.queue_len + " в очереди)") : "";
     document.getElementById("xferTitle").textContent = arrow + ": " + xf.filename + q;
     if (xf.phase === "verifying") {

@@ -29,6 +29,7 @@ typedef enum {
     OV_SUB_KAIHEN,     // kaiHEN: Plugins / Mods / Install Mods
     OV_SUB_FILES,      // Files: NAND USER / SD CARD
     OV_SUB_SAVES,      // Save Data Manager: 3 modes
+    OV_SUB_EXTRAS,     // Extras Finder: All / Updates / DLC / Mods / Saves / Covers
 } OvTouchSub;
 
 typedef enum {
@@ -50,6 +51,8 @@ typedef enum {
     OV_LIST_MOD_PICK,
     OV_LIST_THEMES,
     OV_LIST_LAYOUTS,
+    OV_LIST_BGM,
+    OV_LIST_EXTRAS,
 } OvTouchList;
 
 // Abstract keys (independent of libnx so the gesture engine is host-testable).
