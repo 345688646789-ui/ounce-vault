@@ -36,6 +36,12 @@ from mtp_engine import (
     DIRECT_INSTALL_EXTS,
     ROOT_PARENT,
     is_direct_install_name,
+    sanitize_mtp_filename,
+    sanitized_mtp_name,
+    TURBO_FOLDER_FILENAME,
+    TURBO_FOLDER_MIN_FILES,
+    plan_turbo_folder,
+    classify_ouncevault_console,
     release_macos_ptpcamera,
 )
 
@@ -395,6 +401,10 @@ class AppController:
         self._direct_storage_ids: Dict[int, str] = {}
         self.direct_bundle: Optional[Dict[str, Any]] = None
         self.direct_bundle_pace_sec: float = DIRECT_BUNDLE_PACE_SEC
+        self._device_kind: str = ""
+        self._device_label: str = ""
+        self._is_dbi: bool = False
+        self._is_ouncevault: bool = False
 
         self._worker = threading.Thread(target=self._worker_loop, daemon=True)
         self._worker.start()
@@ -444,6 +454,8 @@ class AppController:
             self.transfer_phase = phase
 
     def _probe_switch_paused_streams(self, storages: List[Any]) -> Optional[Dict[str, Any]]:
+        if not self._is_ouncevault_connected():
+            return None
         if not hasattr(self.client, "probe_paused_direct_stream"):
             return None
         for st in storages:
@@ -452,7 +464,12 @@ class AppController:
                 if info:
                     target = "sd" if _storage_is_sd_direct(st) else "nand"
                     merged = dict(self.paused_transfer or {})
-                    if merged.get("remote_name") != info.get("name"):
+                    saved_name = merged.get("remote_name")
+                    paused_name = info.get("name")
+                    if saved_name != paused_name and (
+                        not saved_name or not paused_name
+                        or sanitize_mtp_filename(str(saved_name)) != sanitize_mtp_filename(str(paused_name))
+                    ):
                         merged = {}
                     merged.update({
                         "kind": "direct-install",
@@ -491,6 +508,12 @@ class AppController:
                         self._direct_storage_ids[stream_storage_id] = "nand"
                     if stream_sd_storage_id is not None:
                         self._direct_storage_ids[stream_sd_storage_id] = "sd"
+                    usb_product = str(getattr(self.client.transport, "usb_product", "") or "")
+                    classified = classify_ouncevault_console(self.client.device_info, st_objs, usb_product)
+                    self._device_kind = classified["device_kind"]
+                    self._device_label = classified["device_label"]
+                    self._is_dbi = bool(classified.get("is_dbi"))
+                    self._is_ouncevault = bool(classified.get("is_ouncevault"))
                     sw_paused = self._probe_switch_paused_streams(st_objs)
                     if sw_paused is not None:
                         self.paused_transfer = sw_paused
@@ -505,6 +528,10 @@ class AppController:
             return {
                 "connected": connected,
                 "device": dev,
+                "device_kind": self._device_kind if connected else "",
+                "device_label": self._device_label if connected else "",
+                "is_dbi": self._is_dbi if connected else False,
+                "is_ouncevault": self._is_ouncevault if connected else False,
                 "storages": storages,
                 "stream_storage_id": stream_storage_id,
                 "stream_sd_storage_id": stream_sd_storage_id,
@@ -518,8 +545,8 @@ class AppController:
                 "last_verified": dict(self.last_verified) if self.last_verified else None,
                 "paused_transfer": dict(self.paused_transfer) if self.paused_transfer else None,
                 "capabilities": {
-                    "resumable": bool(connected and hasattr(self.client, "supports_resumable") and self.client.supports_resumable()),
-                    "sha256": bool(connected and hasattr(self.client, "supports_sha256") and self.client.supports_sha256()),
+                    "resumable": bool(connected and self._is_ouncevault_connected() and hasattr(self.client, "supports_resumable") and self.client.supports_resumable()),
+                    "sha256": bool(connected and self._is_ouncevault_connected() and hasattr(self.client, "supports_sha256") and self.client.supports_sha256()),
                 },
                 "transfer": {
                     "active": self.transfer_active,
@@ -544,7 +571,17 @@ class AppController:
                 if self.client.connected:
                     self.client.close()
                 info = self.client.connect(auto_kill_ptp=True)
-                self.last_notice = f"Подключено: {info.manufacturer} {info.model}"
+                try:
+                    st_objs = self.client.get_storages()
+                except Exception:
+                    st_objs = []
+                usb_product = str(getattr(self.client.transport, "usb_product", "") or "")
+                classified = classify_ouncevault_console(info, st_objs, usb_product)
+                self._device_kind = classified["device_kind"]
+                self._device_label = classified["device_label"]
+                self._is_dbi = bool(classified.get("is_dbi"))
+                self._is_ouncevault = bool(classified.get("is_ouncevault"))
+                self.last_notice = f"Подключено: {self._device_label}"
             except (MtpDeviceNotFound, MtpUsbBusyError, MtpError) as exc:
                 self.last_error = str(exc)
                 raise
@@ -585,7 +622,7 @@ class AppController:
     def mkdir_switch(self, storage_id: int, parent_handle: int, name: str) -> Dict[str, Any]:
         if not self.client.connected:
             raise MtpError("Switch 2 не подключён")
-        h = self.client.create_folder(storage_id, parent_handle, name.strip())
+        h = self.client.create_folder(storage_id, parent_handle, sanitized_mtp_name(name, is_dir=True))
         return {"ok": True, "handle": h}
 
     def delete_switch(self, handle: Optional[int] = None, handles: Optional[List[int]] = None) -> Dict[str, Any]:
@@ -748,7 +785,13 @@ class AppController:
             p = local_paths[0]
             if not os.path.isfile(p) or not is_direct_install_name(p):
                 raise MtpError(f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz: {os.path.basename(p)}")
-            st_stream = _find_direct_storage(self.client.get_storages(), target)
+            st_objs = self.client.get_storages()
+            self._sync_device_classification(st_objs)
+            if self._is_dbi_connected() and p.lower().endswith(".nup"):
+                raise MtpError(
+                    "DBI (Switch 1) не поддерживает файлы .nup (Switch 2). Выберите .nsp, .nsz, .xci или .xcz."
+                )
+            st_stream = _find_direct_storage(st_objs, target)
             if st_stream is None:
                 raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
             with self.state_lock:
@@ -766,7 +809,16 @@ class AppController:
             raise MtpError(
                 f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz (в «{bad}» не найдено подходящих файлов)"
             )
-        st_stream = _find_direct_storage(self.client.get_storages(), target)
+        st_objs = self.client.get_storages()
+        self._sync_device_classification(st_objs)
+        if self._is_dbi_connected():
+            nup_items = [it for it in plan if it.name.lower().endswith(".nup")]
+            if nup_items:
+                raise MtpError(
+                    f"DBI (Switch 1) не поддерживает файлы .nup (Switch 2): {nup_items[0].name}. "
+                    "Используйте .nsp, .nsz, .xci или .xcz."
+                )
+        st_stream = _find_direct_storage(st_objs, target)
         if st_stream is None:
             raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
         with self.state_lock:
@@ -947,14 +999,20 @@ class AppController:
         target: Any = "nand",
     ) -> Tuple[int, int, str]:
         """Validate a dropped-file upload before its body is consumed. Returns (storage, parent, name)."""
-        name = sanitize_remote_name(name)
+        name = sanitized_mtp_name(sanitize_remote_name(name))
         if not self.client.connected:
             raise MtpError("Switch 2 не подключён")
         if direct:
             target = normalize_direct_target(target)
             if not is_direct_install_name(name):
                 raise MtpError(f"Прямая установка поддерживает только .nup/.nsp/.nsz/.xci/.xcz: {name}")
-            st_stream = _find_direct_storage(self.client.get_storages(), target)
+            st_objs = self.client.get_storages()
+            self._sync_device_classification(st_objs)
+            if self._is_dbi_connected() and name.lower().endswith(".nup"):
+                raise MtpError(
+                    "DBI (Switch 1) не поддерживает файлы .nup (Switch 2). Выберите .nsp, .nsz, .xci или .xcz."
+                )
+            st_stream = _find_direct_storage(st_objs, target)
             if st_stream is None:
                 raise MtpError(SD_DIRECT_MISSING if target == "sd" else NAND_DIRECT_MISSING)
             return st_stream.storage_id, ROOT_PARENT, name
@@ -1003,7 +1061,7 @@ class AppController:
             handle = self.client.send_stream(
                 storage_id=storage_id,
                 parent_handle=parent_handle,
-                filename=name,
+                filename=sanitized_mtp_name(name),
                 stream=reader,
                 total_size=reader.length,
                 progress_cb=self._on_progress,
@@ -1012,11 +1070,12 @@ class AppController:
             if not reader.complete:
                 raise MtpError("Передача из браузера оборвалась")
             with self.state_lock:
+                remote_name = sanitize_mtp_filename(name)
                 if direct:
-                    self.last_notice = f"Прямая установка завершена: {name}"
+                    self.last_notice = f"Прямая установка завершена: {remote_name}"
                 else:
-                    self.last_notice = f"Загружено на Switch 2: {name}"
-            return {"ok": True, "handle": handle, "name": name, "size": reader.length, "direct": direct}
+                    self.last_notice = f"Загружено на Switch 2: {remote_name}"
+            return {"ok": True, "handle": handle, "name": remote_name, "size": reader.length, "direct": direct}
         except MtpCancelled:
             with self.state_lock:
                 self.last_notice = "Передача отменена"
@@ -1046,11 +1105,100 @@ class AppController:
             self.transfer_mbps = mbps
             self.transfer_eta = eta
 
+    @staticmethod
+    def _fmt_turbo_size(n: int) -> str:
+        if n >= 1024 * 1024 * 1024:
+            return f"{n / (1024 * 1024 * 1024):.2f} GB"
+        if n >= 1024 * 1024:
+            return f"{n / (1024 * 1024):.1f} MB"
+        if n >= 1024:
+            return f"{n / 1024:.1f} KB"
+        return f"{n} B"
+
+    def _sync_device_classification(self, st_objs: Optional[List[Any]] = None) -> None:
+        usb_product = str(getattr(getattr(self.client, "transport", None), "usb_product", "") or "")
+        classified = classify_ouncevault_console(getattr(self.client, "device_info", None), st_objs, usb_product)
+        self._device_kind = classified["device_kind"]
+        self._device_label = classified["device_label"]
+        self._is_dbi = bool(classified.get("is_dbi"))
+        self._is_ouncevault = bool(classified.get("is_ouncevault"))
+
+    def _is_dbi_connected(self) -> bool:
+        if getattr(self, "_is_dbi", False) or getattr(self, "_device_kind", "") == "dbi":
+            return True
+        if hasattr(self.client, "is_dbi_device"):
+            try:
+                return bool(self.client.is_dbi_device())
+            except Exception:
+                return False
+        return False
+
+    def _is_ouncevault_connected(self) -> bool:
+        if self._is_dbi_connected() or getattr(self, "_device_kind", "") == "generic":
+            return False
+        if getattr(self, "_is_ouncevault", False) or getattr(self, "_device_kind", "") in ("switch1", "switch2"):
+            return True
+        if hasattr(self.client, "is_ouncevault_device"):
+            try:
+                return bool(self.client.is_ouncevault_device())
+            except Exception:
+                return False
+        return False
+
     def _upload_item_recursive(
         self, storage_id: int, parent_handle: int, local_path: str, direct_target: str = ""
     ) -> Optional[Dict[str, Any]]:
         if os.path.isdir(local_path):
-            name = os.path.basename(local_path.rstrip(os.sep))
+            is_direct = bool(direct_target) or (storage_id in self._direct_storage_ids)
+            if (not is_direct) and self._is_ouncevault_connected() and hasattr(self.client, "send_folder_turbo"):
+                plan = plan_turbo_folder(local_path)
+                if plan.total_files >= TURBO_FOLDER_MIN_FILES:
+                    label = (
+                        f"Turbo Folder: {plan.total_files:,} files "
+                        f"({self._fmt_turbo_size(plan.total_payload_bytes)}) — single stream"
+                    )
+                    with self.state_lock:
+                        self.transfer_file = label
+                        self.transfer_phase = "transferring"
+                        self.transfer_done = 0
+                        self.transfer_total = plan.total_stream_bytes
+                        self.transfer_mbps = 0.0
+                        self.transfer_eta = 0.0
+                    try:
+                        res = self.client.send_folder_turbo(
+                            storage_id=storage_id,
+                            parent_handle=parent_handle,
+                            local_dir=local_path,
+                            plan=plan,
+                            progress_cb=self._on_progress,
+                            cancel_event=self.cancel_event,
+                        )
+                        with self.state_lock:
+                            self.last_notice = (
+                                f"Turbo Folder: {plan.total_files:,} files "
+                                f"({self._fmt_turbo_size(plan.total_payload_bytes)}) загружены одним потоком"
+                            )
+                        return res
+                    except MtpCancelled:
+                        raise
+                    except Exception as exc:
+                        with self.state_lock:
+                            self.last_notice = (
+                                f"Turbo Folder отклонён ({exc}) — переключаюсь на обычную загрузку по файлам..."
+                            )
+                        # Best-effort cleanup if an older build created a literal .ov_turbo_upload.ovpack file
+                        try:
+                            rem_entries = self.client.list_dir(storage_id, parent_handle)
+                            leftover = next(
+                                (e for e in rem_entries if (not e.is_folder) and e.name == TURBO_FOLDER_FILENAME),
+                                None,
+                            )
+                            if leftover is not None:
+                                self.client.delete_object(leftover.handle)
+                        except Exception:
+                            pass
+
+            name = sanitized_mtp_name(os.path.basename(local_path.rstrip(os.sep)), is_dir=True)
             entries = self.client.list_dir(storage_id, parent_handle)
             existing = next((e for e in entries if e.is_folder and e.name == name), None)
             folder_h = existing.handle if existing else self.client.create_folder(storage_id, parent_handle, name)
@@ -1067,6 +1215,7 @@ class AppController:
             total = os.path.getsize(local_path)
             is_direct = bool(direct_target) or (storage_id in self._direct_storage_ids)
             target = direct_target or self._direct_storage_ids.get(storage_id, "")
+            remote_name = sanitized_mtp_name(name)
             with self.state_lock:
                 self.transfer_file = name
                 self.transfer_phase = "transferring"
@@ -1079,27 +1228,42 @@ class AppController:
                     "local_path": local_path,
                     "storage_id": storage_id,
                     "parent_handle": parent_handle,
-                    "remote_name": name,
+                    "remote_name": remote_name,
                     "target": target,
                     "total_size": total,
                     "bytes_done": 0,
                     "status": "active",
                 }
-            if is_direct and hasattr(self.client, "send_direct_nup_resumable"):
+            use_ov = self._is_ouncevault_connected()
+            if is_direct and not use_ov:
+                if self._is_dbi_connected() and remote_name.lower().endswith(".nup"):
+                    raise MtpError(
+                        "DBI (Switch 1) не поддерживает файлы .nup (Switch 2). Используйте .nsp, .nsz, .xci или .xcz."
+                    )
+                h = self.client.send_file(
+                    storage_id=storage_id,
+                    parent_handle=ROOT_PARENT,
+                    local_path=local_path,
+                    remote_name=remote_name,
+                    progress_cb=self._on_progress,
+                    cancel_event=self.cancel_event,
+                )
+                res = {"handle": h, "name": remote_name, "size": total, "resumed_from": 0, "sha256": "", "verified": False}
+            elif is_direct and hasattr(self.client, "send_direct_nup_resumable"):
                 res = self.client.send_direct_nup_resumable(
                     storage_id=storage_id,
                     local_path=local_path,
-                    remote_name=name,
+                    remote_name=remote_name,
                     progress_cb=self._on_progress,
                     cancel_event=self.cancel_event,
                     phase_cb=self._set_phase,
                 )
-            elif hasattr(self.client, "send_file_resumable"):
+            elif use_ov and hasattr(self.client, "send_file_resumable"):
                 res = self.client.send_file_resumable(
                     storage_id=storage_id,
                     parent_handle=parent_handle,
                     local_path=local_path,
-                    remote_name=name,
+                    remote_name=remote_name,
                     progress_cb=self._on_progress,
                     cancel_event=self.cancel_event,
                     phase_cb=self._set_phase,
@@ -1109,11 +1273,11 @@ class AppController:
                     storage_id=storage_id,
                     parent_handle=parent_handle,
                     local_path=local_path,
-                    remote_name=name,
+                    remote_name=remote_name,
                     progress_cb=self._on_progress,
                     cancel_event=self.cancel_event,
                 )
-                res = {"handle": h, "name": name, "size": total, "resumed_from": 0, "sha256": "", "verified": False}
+                res = {"handle": h, "name": remote_name, "size": total, "resumed_from": 0, "sha256": "", "verified": False}
             return res
 
     def _download_dir_recursive(self, storage_id: int, folder_handle: int, local_dir: str) -> int:
@@ -1533,31 +1697,36 @@ class AppController:
                         self.direct_bundle["done_bytes"] = _base + done
 
             try:
-                if hasattr(self.client, "send_direct_nup_resumable"):
+                use_ov = self._is_ouncevault_connected()
+                if use_ov and hasattr(self.client, "send_direct_nup_resumable"):
                     self.client.send_direct_nup_resumable(
                         storage_id=job.storage_id,
                         local_path=item.path,
-                        remote_name=item.name,
+                        remote_name=sanitized_mtp_name(item.name),
                         progress_cb=_bundle_prog,
                         cancel_event=self.cancel_event,
                         phase_cb=self._set_phase,
                     )
-                elif hasattr(self.client, "send_file_resumable"):
+                elif use_ov and hasattr(self.client, "send_file_resumable"):
                     self.client.send_file_resumable(
                         storage_id=job.storage_id,
                         parent_handle=ROOT_PARENT,
                         local_path=item.path,
-                        remote_name=item.name,
+                        remote_name=sanitized_mtp_name(item.name),
                         progress_cb=_bundle_prog,
                         cancel_event=self.cancel_event,
                         phase_cb=self._set_phase,
                     )
                 else:
+                    if self._is_dbi_connected() and item.name.lower().endswith(".nup"):
+                        raise MtpError(
+                            "DBI (Switch 1) не поддерживает файлы .nup (Switch 2). Используйте .nsp, .nsz, .xci или .xcz."
+                        )
                     self.client.send_file(
                         storage_id=job.storage_id,
                         parent_handle=ROOT_PARENT,
                         local_path=item.path,
-                        remote_name=item.name,
+                        remote_name=sanitized_mtp_name(item.name),
                         progress_cb=_bundle_prog,
                         cancel_event=self.cancel_event,
                     )
@@ -1805,7 +1974,15 @@ def is_root_user_nand_storage(st: Any) -> bool:
 
 def is_stream_storage_desc(desc: str) -> bool:
     d = (desc or "").lower()
-    return "direct nup" in d or "direct game" in d or "direct install" in d or ("stream" in d and ("nup" in d or "game" in d or "install" in d))
+    return (
+        "direct nup" in d
+        or "direct game" in d
+        or "direct install" in d
+        or "microsd install" in d
+        or "nand install" in d
+        or "sd install" in d
+        or ("stream" in d and ("nup" in d or "game" in d or "install" in d))
+    )
 
 
 SD_DIRECT_MISSING = (

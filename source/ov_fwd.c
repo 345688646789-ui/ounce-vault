@@ -337,6 +337,10 @@ static bool write_vfs_blob(const char *sd_path, const void *data, size_t n) {
 // Auto-harvest Switch 2 (04...) RSA-3072 main.npdm + 0x1a4 codeinfo.bin from installed console titles
 // via fsp-ldr (plat_read_program_policy) into HOSTS_DIR. Only invoked explicitly on Y press.
 int ov_fwd_harvest_console_donors(int max_harvest) {
+#ifdef OV_SWITCH1
+    (void)max_harvest;
+    return 0;
+#endif
     if (max_harvest <= 0) max_harvest = 3;
     uint64_t *ids = NULL;
     int n = apps_ids(&ids);
@@ -530,6 +534,11 @@ bool ov_fwd_build_and_install(OvFwdState *fs, const OvFwdApp *a, const OvFwdOpti
     if (out_need_restart) *out_need_restart = false;
     if (out_tid) *out_tid = 0;
     if (out_nsp_path && nsp_cap) out_nsp_path[0] = 0;
+#ifdef OV_SWITCH1
+    (void)fs; (void)a; (void)opts; (void)keys_path; (void)cb; (void)ctx;
+    if (out_msg && msgn) snprintf(out_msg, msgn, "Switch 2 .nro Forwarders are not supported on Switch 1 (use hbmenu or sphaira).");
+    return false;
+#endif
     if (out_msg && msgn) out_msg[0] = 0;
 
     if (!fs || !a || !opts) {

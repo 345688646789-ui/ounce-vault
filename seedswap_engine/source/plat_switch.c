@@ -11,7 +11,9 @@
 #include <string.h>
 #include <time.h>
 #include <switch.h>
+#ifndef OV_SWITCH1
 #include <kaihen.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -599,7 +601,11 @@ static void apps_titles(AppEntry *out, int n) {
     memset(buf, 0, size);
     AsyncValue v;
     memset(&v, 0, sizeof(v));
+#ifdef OV_SWITCH1
+    Result rc = nsListApplicationTitle(&v, NsApplicationControlSource_Storage, ids, k, buf, size);
+#else
     Result rc = nsListApplicationTitle2(&v, NsApplicationControlSource_Storage, ids, k, buf, size);
+#endif
     if (R_FAILED(rc)) {
         app_log("apps: no title list (0x%x)", (unsigned)rc);
         broken = true;
@@ -915,6 +921,9 @@ static Result open_loader_root(Service *out, bool *owned) {
         out->own_handle = 0;
         return 0;
     }
+#ifdef OV_SWITCH1
+    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+#else
     Service ro, hen;
     Result rc = kaihenGetRoSession(&ro);
     if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
@@ -928,6 +937,7 @@ static Result open_loader_root(Service *out, bool *owned) {
     serviceCreate(out, h);
     *owned = true;
     return 0;
+#endif
 }
 
 #define HEN_GET_STATUS 0
@@ -938,13 +948,23 @@ static Result open_loader_root(Service *out, bool *owned) {
 #define HEN_GET_SIGNATURE_PATCHES 28
 #define HEN_UNKNOWN_COMMAND 0x1ba0a
 
+#ifndef OV_SWITCH1
 static Result hen_open(Service *hen) {
     Service ro;
     Result rc = kaihenGetRoSession(&ro);
     if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, hen);
     return rc;
 }
+#endif
 
+#ifdef OV_SWITCH1
+int plat_layeredfs(void) { return 3; }
+SigSource plat_signature_source(void) { return SIGSRC_HEN; }
+int plat_hen_protocol(void) { return 0; }
+int plat_signature_patches(void) { return 1; }
+int plat_signature_patches_set(bool on) { (void)on; return 0; }
+int plat_signature_plugin_install(void) { return 0; }
+#else
 static int g_level = -2;
 static bool g_hen_patches;
 
@@ -1091,6 +1111,7 @@ int plat_signature_plugin_install(void) {
     if (f) vfs_close(f);
     return ok ? 1 : -1;
 }
+#endif /* OV_SWITCH1 */
 
 int plat_read_program_policy(uint64_t program, uint8_t **npdm, size_t *n, uint8_t info[0x1a4]) {
     static const u8 STORAGES[] = {NcmStorageId_SdCard, NcmStorageId_BuiltInUser, NcmStorageId_GameCard};
@@ -1648,12 +1669,14 @@ int home_launch_version(uint64_t app, uint32_t version) {
         rc = avmPushLaunchVersion(app, version);
         avmExit();
     }
+#ifndef OV_SWITCH1
     Result nrc = nsInitialize();
     if (R_SUCCEEDED(nrc)) {
         nrc = nsPushLaunchVersion(app, version);
         nsExit();
     }
     if (R_FAILED(nrc)) app_log("HOME: nsPushLaunchVersion(%016llx, %u) rc=0x%x", (unsigned long long)app, version, nrc);
+#endif
     return R_FAILED(rc) ? home_fail("set the launch version", rc) : 0;
 }
 
@@ -1703,6 +1726,7 @@ int home_version_list_entry(uint64_t app, VersionEntry *out) {
     return R_FAILED(rc) ? -1 : 0;
 }
 
+#ifndef OV_SWITCH1
 static bool ascii_ci_find(const char *hay, size_t hlen, const char *needle, size_t *pos_out) {
     size_t nlen = strlen(needle);
     if (!nlen || hlen < nlen) return false;
@@ -1719,6 +1743,7 @@ static bool ascii_ci_find(const char *hay, size_t hlen, const char *needle, size
     }
     return false;
 }
+#endif
 
 void home_diag_update_lock(uint64_t app, uint32_t installed_ver) {
     app &= ~0xfffull;
@@ -1791,6 +1816,7 @@ void home_diag_update_lock(uint64_t app, uint32_t installed_ver) {
         app_log("DIAG %016llx: nsInitialize failed rc=0x%x", (unsigned long long)app, nrc);
     }
 
+#ifndef OV_SWITCH1
     /* Read-only check of Switch 2 FunctionBlackList sysdata (0400000000000828) */
     Result brc = romfsMountFromDataArchive(0x0400000000000828ULL, NcmStorageId_BuiltInSystem, "bl828");
     if (R_SUCCEEDED(brc)) {
@@ -1834,6 +1860,7 @@ void home_diag_update_lock(uint64_t app, uint32_t installed_ver) {
     } else {
         app_log("DIAG %016llx: FunctionBlackList(0828) mount rc=0x%x", (unsigned long long)app, brc);
     }
+#endif
 }
 
 static bool g_net_up;

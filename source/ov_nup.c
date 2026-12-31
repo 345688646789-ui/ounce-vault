@@ -201,7 +201,11 @@ static void refresh_sig_and_home_ready(OvNupState *st) {
     switch (src) {
     case SIGSRC_HEN:
         st->sig_status = OV_SIG_READY;
+        #ifdef OV_SWITCH1
+        snprintf(st->sig_label, sizeof(st->sig_label), "Atmosphere (Switch 1): Ready");
+#else
         snprintf(st->sig_label, sizeof(st->sig_label), "kaiHEN sigpatches: ACTIVE");
+#endif
         break;
     case SIGSRC_PLUGIN:
         st->sig_status = OV_SIG_READY;
@@ -1133,6 +1137,12 @@ bool ov_nup_install_path_to_home_target(OvNupState *st, const char *nup_path_in,
         snprintf(out_msg, msgn, "Installer engine not ready or empty dump path.");
         return false;
     }
+#ifdef OV_SWITCH1
+    if (ov_nup_format_from_name(nup_path_in) == OV_DUMP_NUP) {
+        snprintf(out_msg, msgn, "Switch 2 .nup format is not supported on Switch 1. Use .nsp, .nsz, .xci, or .xcz.");
+        return false;
+    }
+#endif
 
     ov_ss_reset_cancel();
     g_prog_cb = cb;
@@ -1617,6 +1627,13 @@ bool ov_nup_install_stream_to_home_target(struct NupStream *stream, bool to_sd,
         if (stream) nup_stream_fail(stream, out_msg);
         return false;
     }
+#ifdef OV_SWITCH1
+    if (ov_nup_format_from_name(stream->name) == OV_DUMP_NUP) {
+        snprintf(out_msg, msgn, "Switch 2 .nup format is not supported on Switch 1. Use .nsp, .nsz, .xci, or .xcz.");
+        nup_stream_fail(stream, out_msg);
+        return false;
+    }
+#endif
 
     ov_ss_reset_cancel();
     g_prog_cb = cb;

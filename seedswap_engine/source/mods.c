@@ -1949,7 +1949,11 @@ bool mods_resume(const char *folder, const char *game_dir, uint64_t title_id, co
 }
 
 #define KAIHEN_LIST "kaihen-files.txt"
+#ifdef OV_SWITCH1
+#define KAIHEN_PATCHES "/atmosphere/exefs_patches"
+#else
 #define KAIHEN_PATCHES "/kaihen/exefs_patches"
+#endif
 
 typedef struct {
     char *text;

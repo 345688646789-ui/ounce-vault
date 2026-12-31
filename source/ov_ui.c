@@ -154,7 +154,11 @@ static void draw_capacity_card(OvCanvas *c, int x, int y, int w, int h,
 static void draw_header(OvCanvas *c, const AppState *st) {
     // Brand left
     ov_icon_vault(c, 28, 16, 40, COL_CYAN, COL_EMERALD);
+    #ifdef OV_SWITCH1
+    ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 15, COL_TEXT_PRI, "OunceVault NX");
+#else
     ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 15, COL_TEXT_PRI, "OunceVault");
+#endif
     ov_draw_text(c, OV_FONT_REGULAR, 12.5f, 81, 41, COL_TEXT_MUTED, "Switch 2 Safe Storage & OpenMTP Manager");
 
     // Center-right segmented tabs

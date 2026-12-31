@@ -168,7 +168,11 @@ namespace haze {
             /* Report strings. */
             u8 iManufacturer, iProduct, iSerialNumber;
             R_TRY(usbDsAddUsbStringDescriptor(std::addressof(iManufacturer), "Nintendo"));
+#ifdef OV_SWITCH1
+            R_TRY(usbDsAddUsbStringDescriptor(std::addressof(iProduct), "OunceVault NX"));
+#else
             R_TRY(usbDsAddUsbStringDescriptor(std::addressof(iProduct), "Nintendo Switch"));
+#endif
             R_TRY(usbDsAddUsbStringDescriptor(std::addressof(iSerialNumber), GetSerialNumber()));
 
             /* Send device descriptors */

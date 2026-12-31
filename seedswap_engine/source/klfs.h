@@ -2,7 +2,11 @@
 #pragma once
 #include "util.h"
 
+#ifdef OV_SWITCH1
+#define KLFS_CONTENTS "/atmosphere/contents"
+#else
 #define KLFS_CONTENTS "/kaihen/contents"
+#endif
 #define KLFS_FILES_WARN 12000
 #define KLFS_OWN_SUFFIX ".host"
 #define KLFS_DLC_MARK "dlc.seedswap"

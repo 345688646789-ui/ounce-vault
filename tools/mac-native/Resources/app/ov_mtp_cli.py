@@ -12,10 +12,13 @@ import sys
 import threading
 
 from mtp_engine import (
+    TURBO_FOLDER_MIN_FILES,
+    plan_turbo_folder,
     MtpClient,
     MtpError,
     ROOT_PARENT,
     is_direct_install_name,
+    sanitized_mtp_name,
     release_macos_ptpcamera,
 )
 
@@ -81,7 +84,19 @@ def make_progress(label: str):
 
 def push_recursive(client: MtpClient, storage_id: int, parent_handle: int, local_path: str) -> None:
     if os.path.isdir(local_path):
-        name = os.path.basename(local_path.rstrip(os.sep))
+        if hasattr(client, "is_ouncevault_device") and client.is_ouncevault_device() and hasattr(client, "send_folder_turbo"):
+            plan = plan_turbo_folder(local_path)
+            if plan.total_files >= TURBO_FOLDER_MIN_FILES:
+                label = f"Turbo Folder ({plan.total_files} files, {fmt_size(plan.total_payload_bytes)})"
+                try:
+                    client.send_folder_turbo(
+                        storage_id, parent_handle, local_path,
+                        plan=plan, progress_cb=make_progress(label),
+                    )
+                    return
+                except Exception as exc:
+                    print(f"Turbo Folder fallback to per-file upload: {exc}", file=sys.stderr, flush=True)
+        name = sanitized_mtp_name(os.path.basename(local_path.rstrip(os.sep)), is_dir=True)
         entries = client.list_dir(storage_id, parent_handle)
         existing = next((e for e in entries if e.is_folder and e.name == name), None)
         folder_h = existing.handle if existing else client.create_folder(storage_id, parent_handle, name)

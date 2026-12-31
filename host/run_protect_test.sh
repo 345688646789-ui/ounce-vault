@@ -41,6 +41,8 @@ cc $flags -std=gnu11 $inc -c vendor/sha256.c -o "$tmp/sha.o"
 # shellcheck disable=SC2086
 cc $flags -std=gnu11 $inc -c source/ov_keyscan.c -o "$tmp/keyscan.o"
 # shellcheck disable=SC2086
+cc $flags -std=gnu11 $inc -c source/ov_turbo.c -o "$tmp/turbo.o"
+# shellcheck disable=SC2086
 c++ $flags -Wno-unused-parameter -Wno-unused-function -std=gnu++20 -ffunction-sections -fdata-sections -Wl,--gc-sections $inc \
-  host/protect_mtp_test.cpp "$tmp/protect.o" "$tmp/safety.o" "$tmp/sha.o" "$tmp/keyscan.o" -lpthread -o "$tmp/protect_mtp_test"
+  host/protect_mtp_test.cpp "$tmp/protect.o" "$tmp/safety.o" "$tmp/sha.o" "$tmp/keyscan.o" "$tmp/turbo.o" -lpthread -o "$tmp/protect_mtp_test"
 "$tmp/protect_mtp_test"

@@ -29,7 +29,11 @@ void app_log(const char *fmt, ...);
 #define PUMP_INTERVAL_NS   (150ULL * 1000000ULL)
 #define PATHCAP 768
 
+#ifdef OV_SWITCH1
+static const char *g_contents  = "sdmc:/atmosphere/contents";
+#else
 static const char *g_contents  = "sdmc:/kaihen/contents";
+#endif
 static const char *g_manifests = "sdmc:/switch/ouncevault/mod_manifests";
 static const char *g_stage[OV_MOD_STAGE_DIRS] = {
     "user:/project_spider/mods",

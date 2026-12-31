@@ -56,6 +56,7 @@ static void parse_toolbox_json(const char *path, OvKhPlugin *pl) {
     json_object_put(root);
 }
 
+#ifndef OV_SWITCH1
 static void lookup_plugin_status(const char *status_buf, const char *name, char *out, size_t cap) {
     snprintf(out, cap, "Not in status file");
     if (!status_buf || !status_buf[0] || !name || !name[0]) return;
@@ -99,6 +100,7 @@ static bool has_nso_in_dir(const char *dir, const char *name) {
     closedir(d);
     return found;
 }
+#endif
 
 static int cmp_plugin(const void *a, const void *b) {
     return strcasecmp(((const OvKhPlugin *)a)->name, ((const OvKhPlugin *)b)->name);
@@ -117,6 +119,76 @@ void ov_kaihen_scan(OvKaihenState *st, const OvNupState *nup) {
     memset(st, 0, sizeof(*st));
     st->view_mods = prev_view;
 
+#ifdef OV_SWITCH1
+    // Switch 1 (Atmosphere): scan sdmc:/atmosphere/contents/ for Sysmodules & LayeredFS Mods
+    DIR *ad = opendir("sdmc:/atmosphere/contents");
+    if (ad) {
+        struct dirent *de;
+        while ((de = readdir(ad)) != NULL) {
+            if (!is_hex16(de->d_name)) continue;
+            char cdir[256];
+            int n = snprintf(cdir, sizeof(cdir), "sdmc:/atmosphere/contents/%s", de->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(cdir)) continue;
+            if (!dir_exists(cdir)) continue;
+
+            char p[300], p2[300], p3[300];
+            snprintf(p, sizeof(p), "%s/exefs.nsp", cdir);
+            snprintf(p2, sizeof(p2), "%s/flags/boot2.flag", cdir);
+            snprintf(p3, sizeof(p3), "%s/flags/boot2.flag.disabled", cdir);
+            bool is_sysmod = path_exists(p) || path_exists(p2) || path_exists(p3);
+
+            if (is_sysmod && st->plugin_count < OV_MAX_KH_PLUGINS) {
+                OvKhPlugin *pl = &st->plugins[st->plugin_count++];
+                memset(pl, 0, sizeof(*pl));
+                snprintf(pl->name, sizeof(pl->name), "%.63s", de->d_name);
+                snprintf(pl->display_name, sizeof(pl->display_name), "%.95s", de->d_name);
+                snprintf(pl->dir_path, sizeof(pl->dir_path), "%.255s", cdir);
+                pl->is_critical = false;
+                char tb[300];
+                snprintf(tb, sizeof(tb), "%s/toolbox.json", cdir);
+                parse_toolbox_json(tb, pl);
+                pl->boot_enabled = path_exists(p2);
+                snprintf(pl->live_status, sizeof(pl->live_status), "%s", pl->boot_enabled ? "boot2.flag ON" : "boot2.flag OFF");
+            }
+
+            snprintf(p, sizeof(p), "%s/romfs", cdir);          bool has_romfs_on  = dir_exists(p);
+            snprintf(p, sizeof(p), "%s/romfs.disabled", cdir); bool has_romfs_off = dir_exists(p);
+            snprintf(p, sizeof(p), "%s/exefs", cdir);          bool has_exefs_on  = dir_exists(p);
+            snprintf(p, sizeof(p), "%s/exefs.disabled", cdir); bool has_exefs_off = dir_exists(p);
+            if ((has_romfs_on || has_romfs_off || has_exefs_on || has_exefs_off) && st->mod_count < OV_MAX_KH_MODS) {
+                OvKhMod *m = &st->mods[st->mod_count++];
+                memset(m, 0, sizeof(*m));
+                m->tid = strtoull(de->d_name, NULL, 16);
+                snprintf(m->tid_hex, sizeof(m->tid_hex), "%016llX", (unsigned long long)m->tid);
+                snprintf(m->dir_path, sizeof(m->dir_path), "%.255s", cdir);
+                if (nup) {
+                    for (int i = 0; i < nup->home_count; i++) {
+                        if (nup->home[i].app_id == m->tid) {
+                            snprintf(m->title_name, sizeof(m->title_name), "%.127s", nup->home[i].name);
+                            break;
+                        }
+                    }
+                }
+                if (!m->title_name[0]) snprintf(m->title_name, sizeof(m->title_name), "Title %016llX", (unsigned long long)m->tid);
+                m->has_romfs_on = has_romfs_on;
+                m->has_romfs_off = has_romfs_off;
+                m->has_exefs_on = has_exefs_on;
+                m->has_exefs_off = has_exefs_off;
+                m->has_user_mod = true;
+                m->mod_enabled = (has_romfs_on || has_exefs_on);
+            }
+        }
+        closedir(ad);
+    }
+    if (st->plugin_count > 1) qsort(st->plugins, (size_t)st->plugin_count, sizeof(OvKhPlugin), cmp_plugin);
+    if (st->mod_count > 1) qsort(st->mods, (size_t)st->mod_count, sizeof(OvKhMod), cmp_mod);
+    st->plugin_sel = prev_psel < st->plugin_count ? prev_psel : (st->plugin_count > 0 ? st->plugin_count - 1 : 0);
+    st->plugin_scroll = prev_pscroll;
+    st->mod_sel = prev_msel < st->mod_count ? prev_msel : (st->mod_count > 0 ? st->mod_count - 1 : 0);
+    st->mod_scroll = prev_mscroll;
+    st->scanned = true;
+    return;
+#else
     // Read /kaihen/plugin-status.txt if present
     char *status_buf = NULL;
     {
@@ -221,6 +293,7 @@ void ov_kaihen_scan(OvKaihenState *st, const OvNupState *nup) {
     st->mod_sel = prev_msel < st->mod_count ? prev_msel : (st->mod_count > 0 ? st->mod_count - 1 : 0);
     st->mod_scroll = prev_mscroll;
     st->scanned = true;
+#endif
 }
 
 bool ov_kaihen_toggle_plugin(OvKaihenState *st, int idx, char *out_msg, size_t msgn) {
@@ -231,6 +304,40 @@ bool ov_kaihen_toggle_plugin(OvKaihenState *st, int idx, char *out_msg, size_t m
     OvKhPlugin *pl = &st->plugins[idx];
     char flags_dir[300], mf[320];
     snprintf(flags_dir, sizeof(flags_dir), "%s/flags", pl->dir_path);
+#ifdef OV_SWITCH1
+    char mf_off[336];
+    snprintf(mf, sizeof(mf), "%s/boot2.flag", flags_dir);
+    snprintf(mf_off, sizeof(mf_off), "%s/boot2.flag.disabled", flags_dir);
+    if (pl->boot_enabled) {
+        if (rename(mf, mf_off) != 0 && unlink(mf) != 0 && path_exists(mf)) {
+            snprintf(out_msg, msgn, "Failed to disable %s", mf);
+            return false;
+        }
+        pl->boot_enabled = false;
+        snprintf(pl->live_status, sizeof(pl->live_status), "boot2.flag OFF");
+        snprintf(out_msg, msgn, "Disabled Atmosphere sysmodule '%s' (reboot to apply).", pl->display_name);
+    } else {
+        mkdir(flags_dir, 0777);
+        if (path_exists(mf_off)) {
+            if (rename(mf_off, mf) != 0) {
+                snprintf(out_msg, msgn, "Failed to enable %s", mf);
+                return false;
+            }
+        } else {
+            FILE *f = fopen(mf, "wb");
+            if (!f) {
+                snprintf(out_msg, msgn, "Failed to create %s", mf);
+                return false;
+            }
+            fclose(f);
+        }
+        pl->boot_enabled = true;
+        snprintf(pl->live_status, sizeof(pl->live_status), "boot2.flag ON");
+        snprintf(out_msg, msgn, "Enabled Atmosphere sysmodule '%s' (reboot to apply).", pl->display_name);
+    }
+    app_log("Atmosphere sysmodule toggle: %s", out_msg);
+    return true;
+#else
     snprintf(mf, sizeof(mf), "%s/manual.flag", flags_dir);
 
     if (pl->boot_enabled) {
@@ -253,6 +360,7 @@ bool ov_kaihen_toggle_plugin(OvKaihenState *st, int idx, char *out_msg, size_t m
     }
     app_log("kaiHEN plugin toggle: %s", out_msg);
     return true;
+#endif
 }
 
 bool ov_kaihen_toggle_mod(OvKaihenState *st, int idx, char *out_msg, size_t msgn) {

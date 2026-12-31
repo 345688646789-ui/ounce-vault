@@ -6,6 +6,7 @@ extern "C" void app_log(const char *fmt, ...);
 #include "ov_protect.h"
 #include "ov_nup.h"
 #include "ov_stream_probe.h"
+#include "ov_turbo.h"
 #include "nup_stream.h"
 #include "sha256.h"
 #include <haze.h>
@@ -272,6 +273,118 @@ static bool mtp_apply_staged_update(FsFileSystem *fs, const char *device, const 
     return true;
 }
 
+struct MtpTurboHooks {
+    void (*on_begin)(const char *storage_display, const char *base_dir) = nullptr;
+    void (*on_progress)(uint32_t files_done, uint32_t total_files,
+                        uint64_t bytes_done, uint64_t total_bytes,
+                        uint64_t chunk_bytes, const char *cur_relpath) = nullptr;
+    void (*on_end)(bool ok, uint32_t files_done, uint64_t bytes_done, const char *err_msg) = nullptr;
+};
+
+static MtpTurboHooks g_turbo_hooks{};
+
+struct MtpTurboSession {
+    OvTurboUnpack unpack{};
+    bool          active = false;
+    bool          failed = false;
+    uint64_t      expected_offset = 0;
+
+    ~MtpTurboSession() {
+        if (active) {
+            ov_turbo_finish(&unpack);
+            active = false;
+        }
+    }
+
+    static std::string ParentBaseDir(const char *device, const char *safe) {
+        const char *slash = safe ? std::strrchr(safe, '/') : nullptr;
+        if (!slash || slash == safe) {
+            return std::string(device) + "/";
+        }
+        return std::string(device) + std::string(safe, static_cast<size_t>(slash - safe));
+    }
+
+    Result OnCreate() {
+        if (active) {
+            ov_turbo_finish(&unpack);
+            active = false;
+        }
+        failed = false;
+        expected_offset = 0;
+        return 0;
+    }
+
+    Result OnOpen(const char *device, const char *storage_display, const char *safe, u32 mode, FsFile *out_file) {
+        if ((mode & FsOpenMode_Write) == 0) return kErrBadPath;
+        if (active) {
+            ov_turbo_finish(&unpack);
+            active = false;
+        }
+        const std::string base_dir = ParentBaseDir(device, safe);
+        if (!ov_turbo_init(&unpack, base_dir.c_str())) return kErrBadPath;
+        active = true;
+        failed = false;
+        expected_offset = 0;
+        if (out_file) std::memset(out_file, 0, sizeof(*out_file));
+        if (g_turbo_hooks.on_begin) g_turbo_hooks.on_begin(storage_display, base_dir.c_str());
+        return 0;
+    }
+
+    Result OnWrite(s64 off, const void *buf, u64 write_size) {
+        if (failed) return unpack.blocked_protected ? kErrAccessDenied : kErrBadPath;
+        if (off < 0 || static_cast<uint64_t>(off) != expected_offset) {
+            failed = true;
+            std::snprintf(unpack.error_msg, sizeof(unpack.error_msg),
+                          "non-sequential Turbo write offset");
+            app_log("Turbo Folder: non-sequential offset %lld (expected %llu)",
+                    static_cast<long long>(off),
+                    static_cast<unsigned long long>(expected_offset));
+            return kErrBadPath;
+        }
+        if (!ov_turbo_feed(&unpack, static_cast<const uint8_t *>(buf), static_cast<size_t>(write_size))) {
+            failed = true;
+            app_log("Turbo Folder error: %s", unpack.error_msg);
+            return unpack.blocked_protected ? kErrAccessDenied : kErrBadPath;
+        }
+        expected_offset += write_size;
+        if (g_turbo_hooks.on_progress) {
+            g_turbo_hooks.on_progress(unpack.files_done, unpack.total_files,
+                                      unpack.bytes_done, unpack.total_payload_bytes,
+                                      write_size, unpack.current_relpath);
+        }
+        return 0;
+    }
+
+    void OnClose(FsFileSystem *fs) {
+        const bool fin_ok = ov_turbo_finish(&unpack);
+        const bool ok = (!failed) && fin_ok;
+        active = false;
+        if (fs) fsFsCommit(fs);
+        if (ok) {
+            ov_keyscan_notify_tree();
+            app_log("Turbo Folder: unpacked %u files (%u dirs, %.2f MB) into %s",
+                    unpack.files_done, unpack.dirs_done,
+                    static_cast<double>(unpack.bytes_done) / (1024.0 * 1024.0),
+                    unpack.base_dir);
+        } else {
+            app_log("Turbo Folder failed: %s", unpack.error_msg[0] ? unpack.error_msg : "unpack failed");
+        }
+        if (g_turbo_hooks.on_end) {
+            g_turbo_hooks.on_end(ok, unpack.files_done, unpack.bytes_done, unpack.error_msg);
+        }
+    }
+
+    void OnDelete() {
+        if (active) {
+            ov_turbo_finish(&unpack);
+            active = false;
+            if (g_turbo_hooks.on_end) {
+                g_turbo_hooks.on_end(false, unpack.files_done, unpack.bytes_done, "cancelled");
+            }
+        }
+    }
+};
+
 // =========================================================================
 // Storage 1: "1: Project Spider (NAND)" — STRICTLY sandboxed to /project_spider
 // Physically impossible for MTP host to access /Contents, /save, /Album, etc.
@@ -307,12 +420,17 @@ public:
     Result GetEntryType(const char *path, FsDirEntryType *out_entry_type) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe))) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            if (out_entry_type) *out_entry_type = FsDirEntryType_File;
+            return 0;
+        }
         return fsFsGetEntryType(m_fs, safe, out_entry_type);
     }
 
     Result CreateFile(const char *path, s64 size, u32 option) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || IsRoot(safe)) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) return m_turbo.OnCreate();
         { Result update_rc = 0;
           if (mtp_prepare_overwrite(m_fs, "user:", safe, &update_rc)) return update_rc; }
         const bool want_big = (size >= kBigFileThreshold) || ((option & FsCreateOption_BigFile) != 0) || is_potential_big_file_ext(safe);
@@ -327,6 +445,7 @@ public:
     Result DeleteFile(const char *path) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || IsRoot(safe)) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) { m_turbo.OnDelete(); return 0; }
         if (mtp_protected("user:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
         {
@@ -362,6 +481,10 @@ public:
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || IsRoot(safe)) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            m_write_path[0] = '\0';
+            return m_turbo.OnOpen("user:", GetDisplayName(), safe, mode, out_file);
+        }
         Result rc = fsFsOpenFile(m_fs, safe, mode, out_file);
         if (R_SUCCEEDED(rc) && (mode & FsOpenMode_Write)) {
             std::snprintf(m_write_path, sizeof(m_write_path), "%s", safe);
@@ -370,10 +493,12 @@ public:
     }
 
     Result GetFileSize(FsFile *file, s64 *out_size) override {
+        if (m_turbo.active) { if (out_size) *out_size = 0; return 0; }
         return fsFileGetSize(file, out_size);
     }
 
     Result SetFileSize(FsFile *file, s64 size) override {
+        if (m_turbo.active) return 0;
         if (m_write_path[0]) m_sha_cache.InvalidateIf(m_write_path);
         return fsFileSetSize(file, size);
     }
@@ -383,6 +508,7 @@ public:
     }
 
     Result WriteFile(FsFile *file, s64 off, const void *buf, u64 write_size, u32 option) override {
+        if (m_turbo.active) return m_turbo.OnWrite(off, buf, write_size);
         Result rc = fsFileWrite(file, off, buf, write_size, option);
         if (R_SUCCEEDED(rc) && m_write_path[0]) {
             m_sha_cache.OnWrite(m_write_path, off, buf, write_size);
@@ -391,6 +517,7 @@ public:
     }
 
     void CloseFile(FsFile *file) override {
+        if (m_turbo.active) { m_turbo.OnClose(m_fs); return; }
         fsFileClose(file);
         if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
@@ -453,6 +580,7 @@ public:
 private:
     FsFileSystem *m_fs;
     Sha256StreamCache m_sha_cache;
+    MtpTurboSession   m_turbo{};
     char m_write_path[FS_MAX_PATH] = "";
 
     static bool IsRoot(const char *safe) {
@@ -521,12 +649,17 @@ public:
     Result GetEntryType(const char *path, FsDirEntryType *out_entry_type) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe))) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            if (out_entry_type) *out_entry_type = FsDirEntryType_File;
+            return 0;
+        }
         return fsFsGetEntryType(m_fs, safe, out_entry_type);
     }
 
     Result CreateFile(const char *path, s64 size, u32 option) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) return m_turbo.OnCreate();
         m_sha_cache.InvalidateIf(safe);
         { Result update_rc = 0;
           if (mtp_prepare_overwrite(m_fs, "sdmc:", safe, &update_rc)) return update_rc; }
@@ -542,6 +675,7 @@ public:
     Result DeleteFile(const char *path) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) { m_turbo.OnDelete(); return 0; }
         if (mtp_protected("sdmc:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
         {
@@ -577,6 +711,10 @@ public:
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe))) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            m_write_path[0] = '\0';
+            return m_turbo.OnOpen("sdmc:", GetDisplayName(), safe, mode, out_file);
+        }
         Result rc = fsFsOpenFile(m_fs, safe, mode, out_file);
         if (R_SUCCEEDED(rc) && (mode & FsOpenMode_Write)) {
             std::snprintf(m_write_path, sizeof(m_write_path), "%s", safe);
@@ -585,10 +723,12 @@ public:
     }
 
     Result GetFileSize(FsFile *file, s64 *out_size) override {
+        if (m_turbo.active) { if (out_size) *out_size = 0; return 0; }
         return fsFileGetSize(file, out_size);
     }
 
     Result SetFileSize(FsFile *file, s64 size) override {
+        if (m_turbo.active) return 0;
         if (m_write_path[0]) m_sha_cache.InvalidateIf(m_write_path);
         return fsFileSetSize(file, size);
     }
@@ -598,6 +738,7 @@ public:
     }
 
     Result WriteFile(FsFile *file, s64 off, const void *buf, u64 write_size, u32 option) override {
+        if (m_turbo.active) return m_turbo.OnWrite(off, buf, write_size);
         Result rc = fsFileWrite(file, off, buf, write_size, option);
         if (R_SUCCEEDED(rc) && m_write_path[0]) {
             m_sha_cache.OnWrite(m_write_path, off, buf, write_size);
@@ -606,6 +747,7 @@ public:
     }
 
     void CloseFile(FsFile *file) override {
+        if (m_turbo.active) { m_turbo.OnClose(m_fs); return; }
         fsFileClose(file);
         if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
@@ -667,6 +809,7 @@ public:
 private:
     FsFileSystem *m_fs;
     Sha256StreamCache m_sha_cache;
+    MtpTurboSession   m_turbo{};
     char m_write_path[FS_MAX_PATH] = "";
 
     bool MakeSafePath(const char *in, char *out, size_t out_sz) const {
@@ -728,12 +871,17 @@ public:
     Result GetEntryType(const char *path, FsDirEntryType *out_entry_type) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe))) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            if (out_entry_type) *out_entry_type = FsDirEntryType_File;
+            return 0;
+        }
         return fsFsGetEntryType(m_fs, safe, out_entry_type);
     }
 
     Result CreateFile(const char *path, s64 size, u32 option) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) return m_turbo.OnCreate();
         m_sha_cache.InvalidateIf(safe);
         { Result update_rc = 0;
           if (mtp_prepare_overwrite(m_fs, "user:", safe, &update_rc)) return update_rc; }
@@ -749,6 +897,7 @@ public:
     Result DeleteFile(const char *path) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe)) || std::strcmp(safe, "/") == 0) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) { m_turbo.OnDelete(); return 0; }
         if (mtp_protected("user:", safe, "DeleteObject")) return kErrAccessDenied;
         m_sha_cache.InvalidateIf(safe);
         {
@@ -784,6 +933,10 @@ public:
     Result OpenFile(const char *path, u32 mode, FsFile *out_file) override {
         char safe[FS_MAX_PATH];
         if (!MakeSafePath(path, safe, sizeof(safe))) return kErrBadPath;
+        if (ov_turbo_is_protocol_filename(safe)) {
+            m_write_path[0] = '\0';
+            return m_turbo.OnOpen("user:", GetDisplayName(), safe, mode, out_file);
+        }
         Result rc = fsFsOpenFile(m_fs, safe, mode, out_file);
         if (R_SUCCEEDED(rc) && (mode & FsOpenMode_Write)) {
             std::snprintf(m_write_path, sizeof(m_write_path), "%s", safe);
@@ -792,10 +945,12 @@ public:
     }
 
     Result GetFileSize(FsFile *file, s64 *out_size) override {
+        if (m_turbo.active) { if (out_size) *out_size = 0; return 0; }
         return fsFileGetSize(file, out_size);
     }
 
     Result SetFileSize(FsFile *file, s64 size) override {
+        if (m_turbo.active) return 0;
         if (m_write_path[0]) m_sha_cache.InvalidateIf(m_write_path);
         return fsFileSetSize(file, size);
     }
@@ -805,6 +960,7 @@ public:
     }
 
     Result WriteFile(FsFile *file, s64 off, const void *buf, u64 write_size, u32 option) override {
+        if (m_turbo.active) return m_turbo.OnWrite(off, buf, write_size);
         Result rc = fsFileWrite(file, off, buf, write_size, option);
         if (R_SUCCEEDED(rc) && m_write_path[0]) {
             m_sha_cache.OnWrite(m_write_path, off, buf, write_size);
@@ -813,6 +969,7 @@ public:
     }
 
     void CloseFile(FsFile *file) override {
+        if (m_turbo.active) { m_turbo.OnClose(m_fs); return; }
         fsFileClose(file);
         if (m_write_path[0]) ov_keyscan_notify(m_write_path);
         m_write_path[0] = '\0';
@@ -874,6 +1031,7 @@ public:
 private:
     FsFileSystem *m_fs;
     Sha256StreamCache m_sha_cache;
+    MtpTurboSession   m_turbo{};
     char m_write_path[FS_MAX_PATH] = "";
 
     bool MakeSafePath(const char *in, char *out, size_t out_sz) const {
@@ -1006,9 +1164,15 @@ public:
             return 0;
         }
         const char *dot = std::strrchr(rel, '.');
+#ifdef OV_SWITCH1
+        if (!dot || (strcasecmp(dot, ".nsp") != 0 &&
+                     strcasecmp(dot, ".nsz") != 0 && strcasecmp(dot, ".xci") != 0 &&
+                     strcasecmp(dot, ".xcz") != 0)) return kErrBadPath;
+#else
         if (!dot || (strcasecmp(dot, ".nup") != 0 && strcasecmp(dot, ".nsp") != 0 &&
                      strcasecmp(dot, ".nsz") != 0 && strcasecmp(dot, ".xci") != 0 &&
                      strcasecmp(dot, ".xcz") != 0)) return kErrBadPath;
+#endif
         if (m_job) {
             if (m_paused && strcasecmp(rel, m_job->filename) == 0 && !nup_stream_failed(&m_job->stream)) {
                 std::snprintf(m_pending_name, sizeof(m_pending_name), "%.159s", rel);
@@ -1588,7 +1752,71 @@ static bool is_internal_mtp_file(const char *path) {
     if (colon) base = colon + 1;
     return strcasecmp(base, ".ov_nup_trailer.bin") == 0 ||
            strcasecmp(base, ".ov_stream_probe.bin") == 0 ||
-           strcasecmp(base, ".ov_resume.json") == 0;
+           strcasecmp(base, ".ov_resume.json") == 0 ||
+           strcasecmp(base, OV_TURBO_FILENAME) == 0;
+}
+
+static void mtp_turbo_on_begin(const char *storage_display, const char *base_dir) {
+    mutexLock(&g_mtp_mutex);
+    g_mtp_shared.session_open = true;
+    g_mtp_shared.transferring = true;
+    g_mtp_shared.stream_finalizing = false;
+    g_mtp_shared.has_error = false;
+    g_xfer_start_ticks = armGetSystemTick();
+    g_xfer_bytes_in_file = 0;
+    g_mtp_shared.file_bytes_done = 0;
+    g_mtp_shared.file_bytes_total = 0;
+    g_mtp_shared.speed_mbps = 0.0;
+    std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "TURBO");
+    if (storage_display && storage_display[0]) {
+        std::snprintf(g_mtp_shared.active_storage, sizeof(g_mtp_shared.active_storage), "%.63s", storage_display);
+    }
+    std::snprintf(g_mtp_shared.current_file, sizeof(g_mtp_shared.current_file), "%.255s", base_dir ? base_dir : "");
+    std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text), "Turbo Folder: unpacking stream...");
+    mutexUnlock(&g_mtp_mutex);
+}
+
+static void mtp_turbo_on_progress(uint32_t files_done, uint32_t total_files,
+                                  uint64_t bytes_done, uint64_t total_bytes,
+                                  uint64_t chunk_bytes, const char *cur_relpath) {
+    mutexLock(&g_mtp_mutex);
+    g_mtp_shared.transferring = true;
+    g_mtp_shared.session_bytes += chunk_bytes;
+    g_xfer_bytes_in_file += chunk_bytes;
+    g_mtp_shared.file_bytes_done = bytes_done;
+    g_mtp_shared.file_bytes_total = total_bytes;
+    if (cur_relpath && cur_relpath[0]) {
+        std::snprintf(g_mtp_shared.current_file, sizeof(g_mtp_shared.current_file), "%.255s", cur_relpath);
+    }
+    std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                  "Turbo: %u/%u files", files_done, total_files);
+    uint64_t ns = armTicksToNs(armGetSystemTick() - g_xfer_start_ticks);
+    if (ns > 5000000ULL && g_xfer_bytes_in_file > 0) {
+        g_mtp_shared.speed_mbps =
+            (static_cast<double>(g_xfer_bytes_in_file) / (1024.0 * 1024.0)) /
+            (static_cast<double>(ns) / 1e9);
+    }
+    mutexUnlock(&g_mtp_mutex);
+}
+
+static void mtp_turbo_on_end(bool ok, uint32_t files_done, uint64_t bytes_done, const char *err_msg) {
+    mutexLock(&g_mtp_mutex);
+    g_mtp_shared.transferring = false;
+    g_mtp_shared.files_transferred += files_done;
+    if (ok) {
+        g_mtp_shared.file_bytes_done = bytes_done;
+        g_mtp_shared.file_bytes_total = bytes_done;
+        std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "IDLE");
+        std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                      "Turbo Folder: unpacked %u files (%.2f MB)",
+                      files_done, static_cast<double>(bytes_done) / (1024.0 * 1024.0));
+    } else {
+        g_mtp_shared.has_error = true;
+        std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "ERROR");
+        std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
+                      "Turbo error: %.130s", (err_msg && err_msg[0]) ? err_msg : "unpack failed");
+    }
+    mutexUnlock(&g_mtp_mutex);
 }
 
 static void mtp_stream_mark_active(bool active, uint64_t known_size) {
@@ -1886,10 +2114,17 @@ bool ov_mtp_start(AppState *st) {
     if (!done_mutex_ready) { mutexInit(&g_stream_done_mutex); done_mutex_ready = true; }
 
     mutexInit(&g_mtp_mutex);
+    g_turbo_hooks.on_begin = mtp_turbo_on_begin;
+    g_turbo_hooks.on_progress = mtp_turbo_on_progress;
+    g_turbo_hooks.on_end = mtp_turbo_on_end;
     std::memset(&g_mtp_shared, 0, sizeof(g_mtp_shared));
     g_mtp_shared.active = true;
     std::snprintf(g_mtp_shared.op_label, sizeof(g_mtp_shared.op_label), "WAITING");
+#ifdef OV_SWITCH1
+    std::snprintf(g_mtp_shared.active_storage, sizeof(g_mtp_shared.active_storage), "2: SD Card");
+#else
     std::snprintf(g_mtp_shared.active_storage, sizeof(g_mtp_shared.active_storage), "1: Project Spider (NAND)");
+#endif
     std::snprintf(g_mtp_shared.status_text, sizeof(g_mtp_shared.status_text),
                   "MTP Ready — Plug USB-C into Mac and open OpenMTP");
 

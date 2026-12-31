@@ -248,6 +248,13 @@ bool ov_path_is_delete_protected(const char *path, char *reason_out, size_t reas
 
     if (eq(p, "sdmc:/hbmenu.nro")) return blocked(reason_out, reason_size, "Protected: hbmenu.nro");
     if (within(p, "sdmc:/kaihen")) return blocked(reason_out, reason_size, "Protected: kaihen CFW folder");
+#ifdef OV_SWITCH1
+    if (eq(p, "sdmc:/atmosphere") || within(p, "sdmc:/atmosphere/kips") || within(p, "sdmc:/atmosphere/exefs_patches"))
+        return blocked(reason_out, reason_size, "Protected: Atmosphere CFW system folder");
+    if (within(p, "sdmc:/bootloader")) return blocked(reason_out, reason_size, "Protected: Hekate bootloader folder");
+    if (within(p, "sdmc:/emuMMC")) return blocked(reason_out, reason_size, "Protected: emuMMC partition folder");
+    if (within(p, "sdmc:/Nintendo")) return blocked(reason_out, reason_size, "Protected: Nintendo content folder");
+#endif
     if (eq(p, "sdmc:/") || eq(p, "user:/")) return blocked(reason_out, reason_size, "Protected: storage root cannot be deleted/moved");
 
     static const char *const system_dirs[] = { "user:/Contents", "user:/save", "user:/saveMeta" };

@@ -22,7 +22,11 @@
 #define C_SEC       0xFFB0C6B7u /* #B7C6B0 sage-mist */
 #define C_MUTED     0xFF7A917Eu /* #7E917A moss */
 
+#ifdef OV_SWITCH1
+static const char *TAB_NAMES[V2_TAB_COUNT] = { "USB (MTP)", "Games", "NAND .nro", "Forwarders", "Atmosphere", "Files", "Themes", "Log" };
+#else
 static const char *TAB_NAMES[V2_TAB_COUNT] = { "USB (MTP)", "Games", "NAND .nro", "Forwarders", "kaiHEN", "Files", "Themes", "Log" };
+#endif
 
 typedef struct {
     int x, y, w, h;
@@ -109,8 +113,12 @@ static void header(OvCanvas *c, const V2State *v) {
 
     if (ly == OV_LAYOUT_CLASSIC) {
         ov_icon_vault(c, 28, 14, 40, C_CYAN, C_EMERALD);
+        #ifdef OV_SWITCH1
+        ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 13, C_PRI, "OunceVault NX");
+#else
         ov_draw_text(c, OV_FONT_BOLD, 23.0f, 80, 13, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 81, 39, C_MUTED, "v2.0.0-b5  •  Port made by CATLANTERN with Grok Bot");
+#endif
+        ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 81, 39, C_MUTED, "v2.0.0-b6  •  Port made by CATLANTERN with Grok Bot");
         ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 81, 55, C_PURPLE, "Valt edition • Stay offline, play free.");
 
         int sx = 446, sy = 14, sw = 806, sh = 42;
@@ -137,7 +145,7 @@ static void header(OvCanvas *c, const V2State *v) {
         ov_stroke_rrect(c, 28, 14, 214, 46, 14.0f, 1.1f, C_BORDER);
         ov_icon_vault(c, 38, 21, 32, C_CYAN, C_EMERALD);
         ov_draw_text(c, OV_FONT_BOLD, 18.5f, 78, 19, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 79, 41, C_PURPLE, "v2.0.0-b5 • Console Cards");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 79, 41, C_PURPLE, "v2.0.0-b6 • Console Cards");
 
         // Individual rounded pill tabs
         int sx = 256, sy = 16, gap = 6;
@@ -162,7 +170,7 @@ static void header(OvCanvas *c, const V2State *v) {
         card(c, 16, 16, 184, 688);
         ov_icon_vault(c, 30, 28, 34, C_CYAN, C_EMERALD);
         ov_draw_text(c, OV_FONT_BOLD, 18.0f, 72, 27, C_PRI, "OunceVault");
-        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 73, 49, C_PURPLE, "v2.0.0-b5 • Rail");
+        ov_draw_text(c, OV_FONT_REGULAR, 11.0f, 73, 49, C_PURPLE, "v2.0.0-b6 • Rail");
         ov_fill_rect(c, 28, 76, 160, 1, C_BORDER);
 
         for (int i = 0; i < V2_TAB_COUNT; i++) {
@@ -223,7 +231,7 @@ static void header(OvCanvas *c, const V2State *v) {
     ov_fill_rect(c, 0, 45, OV_SCREEN_W, 1, C_BORDER);
     ov_icon_vault(c, 24, 9, 28, C_CYAN, C_EMERALD);
     ov_draw_text(c, OV_FONT_BOLD, 18.0f, 62, 13, C_PRI, "OunceVault");
-    ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 178, 17, C_MUTED, "v2.0.0-b5  •  Valt edition");
+    ov_draw_text(c, OV_FONT_REGULAR, 12.0f, 178, 17, C_MUTED, "v2.0.0-b6  •  Valt edition");
     ov_fill_rrect(c, 356, 10, 120, 26, 13.0f, ov_rgba(0x6E, 0x8F, 0x63, 75));
     ov_stroke_rrect(c, 356, 10, 120, 26, 13.0f, 1.0f, ov_rgba(0xC8, 0xB5, 0x7A, 180));
     ov_draw_text_center(c, OV_FONT_BOLD, 12.5f, 416, 16, C_PRI, TAB_NAMES[v->tab]);
@@ -2347,6 +2355,15 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
     int top_h = 58;
     card(c, cr.x, cr.y, cr.w, top_h);
     ov_draw_text_ellipsis(c, OV_FONT_BOLD, 17.0f, cr.x + 20, cr.y + 8, cr.w - 360, C_PRI,
+#ifdef OV_SWITCH1
+                 sv == 2 ? "Install LayeredFS Mods (ZIP or folder)"
+                 : sv == 1 ? "Atmosphere LayeredFS Mods (sdmc:/atmosphere/contents/)"
+                           : "Atmosphere Sysmodules (sdmc:/atmosphere/contents/)");
+    ov_draw_text_ellipsis(c, OV_FONT_REGULAR, 12.5f, cr.x + 20, cr.y + 34, cr.w - 360, C_SEC,
+                 sv == 2 ? "Drop mods into SD: sdmc:/switch/ouncevault/mods/ or sdmc:/mods/"
+                 : sv == 1 ? "Toggles romfs/ and exefs/ folders in sdmc:/atmosphere/contents/."
+                           : "Toggles flags/boot2.flag for sysmodule boot auto-start (reboot to apply).");
+#else
                  sv == 2 ? "Install LayeredFS Mods (ZIP or folder)"
                  : sv == 1 ? "kaiHEN LayeredFS Mods (sdmc:/kaihen/contents/)"
                            : "kaiHEN Background Plugins (sdmc:/kaihen/plugins/)");
@@ -2354,6 +2371,7 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
                  sv == 2 ? "Drop mods via USB-C into user:/project_spider/mods/  •  or SD: sdmc:/switch/ouncevault/mods/ , sdmc:/mods/"
                  : sv == 1 ? "Toggles user romfs/ and exefs/ folders only — SeedSwap files are never touched."
                            : "Toggles flags/manual.flag for boot auto-start. Status from plugin-status.txt.");
+#endif
 
     int px = cr.x + cr.w - 18;
     char pcnt[40], mcnt[40], icnt[40];
@@ -2383,10 +2401,17 @@ static void draw_kaihen(OvCanvas *c, const V2State *v) {
     if (sv == 2) {
         draw_install_mods(c, v, lx, ly, lw);
     } else if (sv == 0) {
+#ifdef OV_SWITCH1
+        ov_draw_text(c, OV_FONT_BOLD, 14.5f, lx + 20, ly + 14, C_PRI, "Installed Atmosphere Sysmodules");
+        ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, lx + lw - 20, ly + 16, C_SEC, "A: Toggle boot2.flag  •  X: LayeredFS Mods");
+        if (kh->plugin_count == 0) {
+            ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, lx + lw / 2, ly + 210, C_AMBER, "No sysmodules found in sdmc:/atmosphere/contents/");
+#else
         ov_draw_text(c, OV_FONT_BOLD, 14.5f, lx + 20, ly + 14, C_PRI, "Installed kaiHEN Plugins");
         ov_draw_text_right(c, OV_FONT_REGULAR, 13.0f, lx + lw - 20, ly + 16, C_SEC, "A: Toggle Boot Auto-Start  •  X: LayeredFS Mods");
         if (kh->plugin_count == 0) {
             ov_draw_text_center(c, OV_FONT_BOLD, 18.0f, lx + lw / 2, ly + 210, C_AMBER, "No plugins found in sdmc:/kaihen/plugins/");
+#endif
             return;
         }
         for (int r = 0; r < kh_rows; r++) {

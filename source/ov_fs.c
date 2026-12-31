@@ -43,7 +43,12 @@ void ov_fs_init(AppState *st) {
     // NEVER open System, BootPartition*, Calibration*, SafeMode, or any other BIS partition.
     FsFileSystem user_fs;
     memset(&user_fs, 0, sizeof(user_fs));
+#ifdef OV_SWITCH1
+    (void)user_fs;
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+#else
     Result rc = fsOpenBisFileSystem(&user_fs, FsBisPartitionId_User, "");
+#endif
     if (R_SUCCEEDED(rc)) {
         int m = fsdevMountDevice("user", user_fs);
         if (m != -1) {

@@ -31,7 +31,11 @@ namespace haze {
     constexpr auto MtpVendorExtensionDesc  = "microsoft.com: 1.0;";
     constexpr u16 MtpFunctionalModeDefault = 0;
     constexpr auto MtpDeviceManufacturer   = "Nintendo";
+#ifdef OV_SWITCH1
+    constexpr auto MtpDeviceModel          = "OunceVault NX";
+#else
     constexpr auto MtpDeviceModel          = "Nintendo Switch";
+#endif
 
     enum StorageId : u32 {
         StorageId_DefaultStorage = 0xffffffffu - 1,

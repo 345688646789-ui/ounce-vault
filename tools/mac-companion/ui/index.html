@@ -301,7 +301,7 @@
     </div>
     <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Не подключено</span></div>
     <div class="actions">
-      <button id="btnConnect" class="primary" onclick="connectSwitch()">Подключить Switch 2</button>
+      <button id="btnConnect" class="primary" onclick="connectSwitch()">Подключить Switch</button>
       <button id="btnDisconnect" class="subtle" onclick="disconnectSwitch()" style="display:none">Отключить</button>
       <button class="subtle" onclick="releaseUsb()" title="Завершить PTPCamera на macOS, если он занял USB">Освободить USB (PTPCamera)</button>
       <button class="danger" onclick="quitApp()">Выход</button>
@@ -347,7 +347,7 @@
          ondrop="onSwitchDrop(event)">
       <div class="pane-head">
         <div class="pane-title-row">
-          <div class="pane-title"><label class="sel-all-lbl" title="Выбрать всё на Switch 2"><input type="checkbox" id="swSelectAll" class="sel-chk" onchange="toggleSwSelectAll(this.checked)" /></label>🎮 Switch 2 (OunceVault) <span class="badge" id="swCount">0</span></div>
+          <div class="pane-title"><label class="sel-all-lbl" title="Выбрать всё на Switch"><input type="checkbox" id="swSelectAll" class="sel-chk" onchange="toggleSwSelectAll(this.checked)" /></label><span id="swDeviceTitle">🎮 Switch 2 (OunceVault)</span> <span class="badge" id="swCount">0</span></div>
           <div style="display:flex;gap:6px">
             <button id="btnBackupSd" class="subtle" onclick="openBackupModal()" disabled title="Скачать всю SD-карту Switch 2 на Mac по USB-C (с докачкой)">💾 Бэкап всей SD</button>
             <button id="btnMkdir" class="subtle" onclick="mkdirSwitch()" disabled>+ Папка</button>
@@ -694,7 +694,7 @@ async function connectSwitch() {
       swCrumbs = [{ name: "/", handle: ROOT_PARENT }];
       await loadSwitch();
     }
-    showBanner("Switch 2 (OunceVault) подключён!", "ok");
+    showBanner((st.device_label || "Switch") + " подключён!", "ok");
   } catch (e) { showBanner(e.message, "err"); }
 }
 
@@ -732,7 +732,15 @@ function isSdCardStorage(st) {
   if (!st || isRootUserNandStorage(st)) return false;
   const d = String(st.description || "").toLowerCase();
   const v = String(st.volume_label || "").toLowerCase();
-  if (d.indexOf("direct nup") >= 0 || (d.indexOf("stream") >= 0 && d.indexOf("nup") >= 0)) return false;
+  if (
+    d.indexOf("direct nup") >= 0 ||
+    d.indexOf("direct game") >= 0 ||
+    d.indexOf("direct install") >= 0 ||
+    d.indexOf("microsd install") >= 0 ||
+    d.indexOf("nand install") >= 0 ||
+    d.indexOf("sd install") >= 0 ||
+    (d.indexOf("stream") >= 0 && (d.indexOf("nup") >= 0 || d.indexOf("game") >= 0 || d.indexOf("install") >= 0))
+  ) return false;
   return d.indexOf("sd card") >= 0 || v.indexOf("sdmc") === 0;
 }
 
@@ -1120,7 +1128,16 @@ function swStorageIsStream(st) {
   if (!st) return false;
   const d = String(st.description || "").toLowerCase();
   const v = String(st.volume_label || "").toLowerCase();
-  return d.indexOf("direct nup") >= 0 || (d.indexOf("stream") >= 0 && d.indexOf("nup") >= 0) || v.indexOf("stream") === 0;
+  return (
+    d.indexOf("direct nup") >= 0 ||
+    d.indexOf("direct game") >= 0 ||
+    d.indexOf("direct install") >= 0 ||
+    d.indexOf("microsd install") >= 0 ||
+    d.indexOf("nand install") >= 0 ||
+    d.indexOf("sd install") >= 0 ||
+    (d.indexOf("stream") >= 0 && (d.indexOf("nup") >= 0 || d.indexOf("game") >= 0 || d.indexOf("install") >= 0)) ||
+    v.indexOf("stream") === 0
+  );
 }
 
 function swMoveAllowed() {
@@ -2031,12 +2048,16 @@ function applyStatus(st) {
   const txt = document.getElementById("statusText");
   if (swConnected) {
     pill.className = "status-pill ok";
-    txt.textContent = st.device ? (st.device.model + " подключён") : "Switch 2 подключён";
+    txt.textContent = (st.device_label || (st.device && st.device.model) || "Switch") + " подключён";
+    const title = document.getElementById("swDeviceTitle");
+    if (title) title.textContent = "🎮 " + (st.device_label || "Switch 2 (OunceVault)");
     document.getElementById("btnConnect").style.display = "none";
     document.getElementById("btnDisconnect").style.display = "";
   } else {
     pill.className = "status-pill" + (st.last_error ? " err" : "");
     txt.textContent = "Не подключено";
+    const titleOff = document.getElementById("swDeviceTitle");
+    if (titleOff) titleOff.textContent = "🎮 Switch (OunceVault)";
     document.getElementById("btnConnect").style.display = "";
     document.getElementById("btnDisconnect").style.display = "none";
     if (prev) {

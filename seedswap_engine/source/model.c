@@ -344,6 +344,10 @@ static void old_loader_cleanup(Library *L) {
 static char g_kaihen_text[96];
 
 static void kaihen_text_update(void) {
+#ifdef OV_SWITCH1
+    snprintf(g_kaihen_text, sizeof(g_kaihen_text), "Atmosphere (Switch 1)");
+    return;
+#endif
     static const struct { int64_t size; const char *name; } HENS[] = {
         {213444, "20261128"}, {213395, "20261128.1"}, {227537, "20261128.1 with PR 34"}, {224304, "20261201"},
         {224355, "20261201.1"},

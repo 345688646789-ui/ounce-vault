@@ -1,4 +1,4 @@
-# OunceVault v2.0.0-b5 (Switch 2)
+# OunceVault v2.0.0-b6 (Switch 2)
 
 All-in-one offline USB-C game, mod, save and custom cover manager for Nintendo Switch 2 running **kaiHEN**.
 

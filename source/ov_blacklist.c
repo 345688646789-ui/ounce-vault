@@ -606,6 +606,9 @@ static void check_backup_state(bool *exists, bool *was_absent, uint64_t *bytes) 
 
 void ov_blacklist_probe(OvBlacklistStatus *st) {
     memset(st, 0, sizeof(*st));
+#ifdef OV_SWITCH1
+    return;
+#endif
 
     char err[128] = "";
     st->sysdata_ok = read_sysdata_info(&st->sysdata_version, &st->sysdata_records, &st->sysdata_bytes, err, sizeof(err));
@@ -656,6 +659,10 @@ void ov_blacklist_probe(OvBlacklistStatus *st) {
 }
 
 bool ov_blacklist_clear(char *msg, size_t msgn) {
+#ifdef OV_SWITCH1
+    if (msg && msgn) snprintf(msg, msgn, "FunctionBlackList patcher is Switch 2 only (not needed on Switch 1).");
+    return false;
+#endif
     app_log("BL: === Clear FunctionBlackList started ===");
     uint64_t sys_v = 0, sys_bytes = 0;
     int sys_recs = 0;
@@ -793,6 +800,10 @@ bool ov_blacklist_clear(char *msg, size_t msgn) {
 }
 
 bool ov_blacklist_restore(char *msg, size_t msgn) {
+#ifdef OV_SWITCH1
+    if (msg && msgn) snprintf(msg, msgn, "FunctionBlackList patcher is Switch 2 only (not needed on Switch 1).");
+    return false;
+#endif
     app_log("BL: === Restore FunctionBlackList backup started ===");
     bool bk_exists = false, bk_absent = false;
     uint64_t bk_bytes = 0;
@@ -876,6 +887,9 @@ bool ov_blacklist_restore(char *msg, size_t msgn) {
 
 int ov_blacklist_auto_clear_on_install(char *note, size_t note_size) {
     if (note && note_size) note[0] = '\0';
+#ifdef OV_SWITCH1
+    return 0;
+#endif
 
     OvBlacklistStatus st;
     ov_blacklist_probe(&st);

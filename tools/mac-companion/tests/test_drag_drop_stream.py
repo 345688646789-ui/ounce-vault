@@ -179,7 +179,7 @@ class TestStreamUploadEndpoint(unittest.TestCase):
             [b"z" * 1234], method="POST",
         )
         self.assertEqual(st, 200, res)
-        _, o = self.find_obj("Pragmata тест.nsp", 0xFFFFFFFD)
+        _, o = self.find_obj("Pragmata test.nsp", 0xFFFFFFFD)
         self.assertIsNotNone(o)
 
     def test_multi_chunk_upload_crosses_usb_chunk_boundary(self):

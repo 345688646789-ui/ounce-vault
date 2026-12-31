@@ -325,8 +325,9 @@ class TestNativeDropBridge(unittest.TestCase):
         p = self.make_file("Тест 'quote' & \"dq\".bin", b"u")
         res = self.native_drop([p], 900, 500)
         self.assertEqual(res["action"], "upload", res)
-        o = self.wait_obj(os.path.basename(p))
+        o = self.wait_obj("""Test 'quote' & _dq_.bin""")
         self.assertIsNotNone(o)
+        self.assertTrue(os.path.isfile(p))
 
 
 if __name__ == "__main__":

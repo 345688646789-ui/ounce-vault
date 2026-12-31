@@ -336,6 +336,14 @@ static void resolve_title_name(uint64_t app_id, const OvSaveKnownTitle *known, i
                 snprintf(out, cap, "%.*s", (int)(cap - 1), lang->name);
                 return;
             }
+#ifdef OV_SWITCH1
+            for (int i = 0; i < 16; i++) {
+                if (acd_buf->nacp.lang[i].name[0]) {
+                    snprintf(out, cap, "%.*s", (int)(cap - 1), acd_buf->nacp.lang[i].name);
+                    return;
+                }
+            }
+#else
             if (acd_buf->nacp.titles_data_format == 0) {
                 for (int i = 0; i < 16; i++) {
                     if (acd_buf->nacp.lang_data.lang[i].name[0]) {
@@ -344,6 +352,7 @@ static void resolve_title_name(uint64_t app_id, const OvSaveKnownTitle *known, i
                     }
                 }
             }
+#endif
         }
     }
 

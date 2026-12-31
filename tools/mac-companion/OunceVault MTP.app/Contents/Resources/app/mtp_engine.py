@@ -22,10 +22,13 @@ import io
 import json
 import os
 import platform
+import re
 import struct
 import subprocess
+import sys
 import threading
 import time
+import unicodedata
 from typing import BinaryIO, Callable, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
@@ -33,6 +36,11 @@ from typing import BinaryIO, Callable, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 OUNCEVAULT_VID = 0x057E
 OUNCEVAULT_PID = 0x201D
+# Nintendo Switch 1 / Switch 2 MTP responders.
+# 0x201D is libhaze / Atmosphere haze / OunceVault (Switch 2) and OunceVault NX (Switch 1).
+# 0x2000 is the default Nintendo Switch device PID, used if usbDs never applies the haze PID
+# (hosversion unset, or the legacy 1.x usbDs path).
+KNOWN_MTP_PIDS = frozenset({0x201D, 0x2000})
 
 USB_CLASS_IMAGE = 0x06
 USB_SUBCLASS_PTP = 0x01
@@ -86,6 +94,321 @@ SW1_SMALL_NCA_MAX = 24 * 1024 * 1024  # 24 MiB: covers CNMT, Control, Legal, Man
 DIRECT_INSTALL_EXTS = (".nup", ".nsp", ".nsz", ".xci", ".xcz")
 SW1_STREAM_EXTS = (".nsp", ".nsz", ".xci", ".xcz")
 
+TURBO_FOLDER_FILENAME = ".ov_turbo_upload.ovpack"
+TURBO_FOLDER_MAGIC = b"OVPK1\x00\x00\x00"
+TURBO_FOLDER_HEADER_LEN = 24
+TURBO_FOLDER_REC_HDR_LEN = 11
+TURBO_TYPE_EOF = 0
+TURBO_TYPE_DIR = 1
+TURBO_TYPE_FILE = 2
+TURBO_FOLDER_MIN_FILES = 8
+TURBO_MAX_RELPATH_BYTES = 512
+MTP_RESERVED_PROTOCOL_FILENAMES = frozenset({
+    NUP_TRAILER_FILENAME,
+    STREAM_PROBE_FILENAME,
+    TURBO_FOLDER_FILENAME,
+    ".ov_resume.json",
+})
+
+
+# ---------------------------------------------------------------------------
+# MTP filename sanitization (remote object names only; local files are untouched)
+# ---------------------------------------------------------------------------
+MTP_MAX_FILENAME_BYTES = 200
+MTP_PARTIAL_SUFFIX = ".ovpart"
+
+_MTP_PUNCTUATION = {
+    "‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'", "ʼ": "'",
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "―": "-",
+    "−": "-", "－": "-",
+}
+_MTP_TRANSLITERATE = {
+    "ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE",
+    "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D",
+    "ł": "l", "Ł": "L", "þ": "th", "Þ": "TH", "ı": "i", "ħ": "h", "Ħ": "H",
+}
+_cyr_letters = "абвгдежзийклмнопрстуфхцчшщъыьэюяіїєґ"
+_cyr_latin = ["a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p",
+              "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya",
+              "i", "yi", "ye", "g"]
+for _cyr, _lat in zip(_cyr_letters, _cyr_latin):
+    _MTP_TRANSLITERATE[_cyr] = _lat
+    _MTP_TRANSLITERATE[_cyr.upper()] = _lat.capitalize()
+del _cyr_letters, _cyr_latin, _cyr, _lat
+_MTP_FORBIDDEN = set(':*?"<>|/\\')
+
+
+def _sanitize_mtp_filename(name: str, *, is_dir: bool = False, max_len: int = MTP_MAX_FILENAME_BYTES) -> str:
+    if not is_dir and name in MTP_RESERVED_PROTOCOL_FILENAMES:
+        return name
+    out = []
+    for original in (name or ""):
+        # Remove symbols before compatibility decomposition (e.g. trademark -> "TM").
+        if original in "™®©℠℗":
+            continue
+        cat = unicodedata.category(original)
+        if cat in ("Cf", "Cs") or original == "\u034f":
+            continue
+        original = _MTP_PUNCTUATION.get(original, original)
+        for ch in unicodedata.normalize("NFKD", original):
+            cat = unicodedata.category(ch)
+            if cat.startswith("M") or cat in ("Cf", "Cs"):
+                continue
+            code = ord(ch)
+            if ch in _MTP_FORBIDDEN or code < 0x20 or code == 0x7F:
+                out.append("_")
+            elif 0x20 <= code <= 0x7E:
+                out.append(ch)
+            elif cat.startswith("Z"):
+                out.append(" ")
+            elif cat == "Cc":
+                out.append("_")
+            elif ch in _MTP_PUNCTUATION:
+                mapped = _MTP_PUNCTUATION[ch]
+                out.append("_" if mapped in _MTP_FORBIDDEN else mapped)
+            elif ch in _MTP_TRANSLITERATE:
+                out.append(_MTP_TRANSLITERATE[ch])
+            elif cat.startswith(("L", "N")):
+                out.append("_")
+            # Drop remaining non-ASCII punctuation and symbols (including emoji).
+    text = "".join(out)
+    text = re.sub(r" {2,}", " ", text)
+    text = re.sub(r"_{2,}", "_", text)
+    text = text.lstrip(" ").rstrip(" .")
+
+    fallback = "folder" if is_dir else "file"
+
+    def meaningful(s: str) -> bool:
+        return any(c not in " ._-" for c in s)
+
+    if is_dir:
+        stem, ext = text, ""
+    else:
+        dot = text.rfind(".")
+        ext = text[dot:] if dot > 0 else ""
+        # A single leading dot denotes a hidden file (including MTP protocol files).
+        # If removing leading symbols exposed the extension, restore a fallback stem.
+        if dot == 0:
+            prefix = []
+            for c in (name or ""):
+                if "." in unicodedata.normalize("NFKD", c):
+                    break
+                prefix.append(c)
+            if any(not c.isspace() and unicodedata.category(c) not in ("Cf", "Cs")
+                   and not unicodedata.category(c).startswith("M") for c in prefix):
+                ext = text
+        if ext and (len(ext) > 20 or not re.fullmatch(r"\.[A-Za-z0-9_+-]+", ext)):
+            ext = ""
+        stem = text[:-len(ext)] if ext else text
+        if ext:
+            if stem.strip(". ") != "":
+                stem = stem.rstrip(" ")
+            else:
+                stem = ""
+
+    if not meaningful(stem):
+        stem = fallback
+
+    if len(stem) + len(ext) > max_len:
+        stem = stem[:max_len - len(ext)].rstrip(" .")
+        if not meaningful(stem):
+            stem = fallback
+    return stem + ext
+
+
+def sanitize_mtp_filename(name: str, *, is_dir: bool = False) -> str:
+    """Return a safe ASCII object name for FAT/exFAT/HOS over MTP.
+
+    This only transforms the remote name; it never changes the local source file.
+    """
+    return _sanitize_mtp_filename(name, is_dir=is_dir)
+
+
+def sanitized_mtp_name(name: str, *, is_dir: bool = False, max_len: int = MTP_MAX_FILENAME_BYTES) -> str:
+    """Sanitize a name being sent and log a single-line notice if it changed."""
+    clean = _sanitize_mtp_filename(name, is_dir=is_dir, max_len=max_len)
+    if clean != name:
+        print(f"MTP filename sanitized: {name!r} -> {clean!r}", file=sys.stderr, flush=True)
+    return clean
+
+
+
+# ---------------------------------------------------------------------------
+# Turbo Folder Upload (OVPK1 single-stream uncompressed folder transfer)
+# ---------------------------------------------------------------------------
+@dataclasses.dataclass
+class TurboFolderEntry:
+    is_dir: bool
+    rel_path: str
+    local_path: str
+    size: int = 0
+
+
+@dataclasses.dataclass
+class TurboFolderPlan:
+    local_dir: str
+    root_name: str
+    entries: List[TurboFolderEntry]
+    total_files: int
+    total_dirs: int
+    total_payload_bytes: int
+    total_stream_bytes: int
+
+
+def _turbo_skip_name(name: str) -> bool:
+    return name == ".DS_Store" or name.startswith("._") or name == "__MACOSX"
+
+
+def plan_turbo_folder(local_dir: str, root_folder_name: Optional[str] = None) -> TurboFolderPlan:
+    """Walk local_dir and build an exact OVPK1 streaming plan without creating temp files."""
+    if not os.path.isdir(local_dir):
+        raise ValueError(f"Not a directory: {local_dir}")
+
+    root_real = os.path.realpath(local_dir)
+    raw_root = root_folder_name if root_folder_name is not None else os.path.basename(local_dir.rstrip(os.sep))
+    root_name = sanitize_mtp_filename(raw_root or "folder", is_dir=True)
+
+    entries: List[TurboFolderEntry] = [
+        TurboFolderEntry(is_dir=True, rel_path=root_name, local_path=local_dir, size=0)
+    ]
+    total_files = 0
+    total_dirs = 1
+    total_payload = 0
+
+    def walk(cur_local: str, cur_rel: str) -> None:
+        nonlocal total_files, total_dirs, total_payload
+        try:
+            items = sorted(os.listdir(cur_local))
+        except OSError:
+            return
+        for item in items:
+            if _turbo_skip_name(item):
+                continue
+            full = os.path.join(cur_local, item)
+            if os.path.islink(full):
+                try:
+                    target_real = os.path.realpath(full)
+                    if not os.path.exists(target_real):
+                        continue
+                    if os.path.commonpath([root_real, target_real]) != root_real:
+                        continue
+                except (OSError, ValueError):
+                    continue
+            if os.path.isdir(full):
+                clean = sanitize_mtp_filename(item, is_dir=True)
+                rel = f"{cur_rel}/{clean}"
+                if len(rel.encode("utf-8")) > TURBO_MAX_RELPATH_BYTES:
+                    raise MtpError(f"Путь внутри папки превышает {TURBO_MAX_RELPATH_BYTES} байт: {rel}")
+                entries.append(TurboFolderEntry(is_dir=True, rel_path=rel, local_path=full, size=0))
+                total_dirs += 1
+                walk(full, rel)
+            elif os.path.isfile(full):
+                clean = sanitize_mtp_filename(item, is_dir=False)
+                rel = f"{cur_rel}/{clean}"
+                if len(rel.encode("utf-8")) > TURBO_MAX_RELPATH_BYTES:
+                    raise MtpError(f"Путь внутри папки превышает {TURBO_MAX_RELPATH_BYTES} байт: {rel}")
+                sz = os.path.getsize(full)
+                entries.append(TurboFolderEntry(is_dir=False, rel_path=rel, local_path=full, size=sz))
+                total_files += 1
+                total_payload += sz
+
+    walk(local_dir, root_name)
+
+    stream_bytes = TURBO_FOLDER_HEADER_LEN + TURBO_FOLDER_REC_HDR_LEN  # header + EOF record
+    for e in entries:
+        rel_len = len(e.rel_path.encode("utf-8"))
+        stream_bytes += TURBO_FOLDER_REC_HDR_LEN + rel_len + (0 if e.is_dir else e.size)
+
+    return TurboFolderPlan(
+        local_dir=local_dir,
+        root_name=root_name,
+        entries=entries,
+        total_files=total_files,
+        total_dirs=total_dirs,
+        total_payload_bytes=total_payload,
+        total_stream_bytes=stream_bytes,
+    )
+
+
+def iter_turbo_folder_stream(plan: TurboFolderPlan, chunk_size: int = 1024 * 1024):
+    """Yield OVPK1 stream chunks directly from disk in memory (zero temp archive files)."""
+    chunk_size = max(4096, int(chunk_size))
+    buf = bytearray()
+
+    def emit_ready():
+        while len(buf) >= chunk_size:
+            out = bytes(buf[:chunk_size])
+            del buf[:chunk_size]
+            yield out
+
+    buf.extend(
+        struct.pack(
+            "<8sIIQ",
+            TURBO_FOLDER_MAGIC,
+            plan.total_files,
+            plan.total_dirs,
+            plan.total_payload_bytes,
+        )
+    )
+    yield from emit_ready()
+
+    for entry in plan.entries:
+        rel_b = entry.rel_path.encode("utf-8")
+        if entry.is_dir:
+            buf.extend(struct.pack("<BHQ", TURBO_TYPE_DIR, len(rel_b), 0))
+            buf.extend(rel_b)
+            yield from emit_ready()
+        else:
+            buf.extend(struct.pack("<BHQ", TURBO_TYPE_FILE, len(rel_b), entry.size))
+            buf.extend(rel_b)
+            yield from emit_ready()
+            remaining = entry.size
+            if remaining > 0:
+                with open(entry.local_path, "rb") as f:
+                    while remaining > 0:
+                        data = f.read(min(chunk_size, remaining))
+                        if not data:
+                            raise MtpError(
+                                f"Файл изменился во время Turbo-загрузки: {entry.local_path}"
+                            )
+                        buf.extend(data)
+                        remaining -= len(data)
+                        yield from emit_ready()
+
+    buf.extend(struct.pack("<BHQ", TURBO_TYPE_EOF, 0, 0))
+    yield from emit_ready()
+    if buf:
+        yield bytes(buf)
+
+
+class _ChunkIteratorStream:
+    """Minimal BinaryIO-like .read(n) adapter over a bytes-chunk generator."""
+
+    def __init__(self, chunk_iter):
+        self._iter = iter(chunk_iter)
+        self._buf = bytearray()
+        self._eof = False
+
+    def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        if n < 0:
+            while not self._eof:
+                try:
+                    self._buf.extend(next(self._iter))
+                except StopIteration:
+                    self._eof = True
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < n and not self._eof:
+            try:
+                self._buf.extend(next(self._iter))
+            except StopIteration:
+                self._eof = True
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
 def is_direct_install_name(path_or_name: str) -> bool:
     low = (path_or_name or "").lower()
@@ -201,7 +524,7 @@ def _pack_ovnuptr1(file_size: int, slices: List[Tuple[int, bytes]]) -> bytes:
 
 
 def _pack_probe_request(filename: str, file_size: int, slices: List[Tuple[int, bytes]]) -> bytes:
-    name_bytes = os.path.basename(filename).encode("utf-8", errors="replace")[:255]
+    name_bytes = sanitize_mtp_filename(os.path.basename(filename)).encode("ascii")
     buf = bytearray()
     buf += STREAM_PROBE_REQ_MAGIC
     buf += struct.pack("<IIQII", STREAM_PROBE_VERSION, 0, file_size, len(name_bytes), len(slices))
@@ -573,7 +896,16 @@ class StorageInfo:
     def is_direct_nup_stream(self) -> bool:
         desc = (self.description or "").lower()
         vol = (self.volume_label or "").lower()
-        return ("direct nup" in desc) or ("direct game" in desc) or ("direct install" in desc) or ("stream" in desc and ("nup" in desc or "game" in desc or "install" in desc)) or ("stream" in vol)
+        return (
+            ("direct nup" in desc)
+            or ("direct game" in desc)
+            or ("direct install" in desc)
+            or ("microsd install" in desc)
+            or ("nand install" in desc)
+            or ("sd install" in desc)
+            or ("stream" in desc and ("nup" in desc or "game" in desc or "install" in desc))
+            or ("stream" in vol)
+        )
 
 
 def is_stream_storage(storage: StorageInfo) -> bool:
@@ -742,6 +1074,9 @@ class PyUsbBulkTransport(BulkTransport):
         self.ep_in = ep_in
         self.ep_out = ep_out
         self.wMaxPacketSize = int(getattr(ep_out, "wMaxPacketSize", 512) or 512)
+        self.usb_product = _usb_string(dev, "product")
+        self.id_vendor = int(getattr(dev, "idVendor", 0) or 0)
+        self.id_product = int(getattr(dev, "idProduct", 0) or 0)
         self.in_max_packet = int(getattr(ep_in, "wMaxPacketSize", 512) or 512)
         self.closed = False
 
@@ -838,6 +1173,211 @@ def _find_mtp_interface(dev):
     return None, None, None
 
 
+def _usb_string(dev, attr: str) -> str:
+    try:
+        val = getattr(dev, attr, None)
+        if callable(val):
+            val = val()
+        return str(val or "")
+    except Exception:
+        return ""
+
+
+def select_ouncevault_usb_device(devices, find_mtp_interface):
+    """Pick the OunceVault MTP device among USB devices.
+
+    Prefers Nintendo 0x057E:0x201D (Switch 2 OunceVault and Switch 1 OunceVault NX),
+    then other Nintendo MTP product IDs (including 0x2000), then any device that
+    exposes a Still-Image/MTP interface. A Nintendo 0x201D device is kept even if
+    its interface cannot be inspected yet, matching the previous primary lookup.
+    """
+    ranked = []
+    fallback_201d = None
+    for cand in devices or []:
+        try:
+            vid = int(getattr(cand, "idVendor", 0) or 0)
+            pid = int(getattr(cand, "idProduct", 0) or 0)
+        except Exception:
+            continue
+        intf = None
+        try:
+            intf, _ep_in, _ep_out = find_mtp_interface(cand)
+        except Exception:
+            intf = None
+        if vid == OUNCEVAULT_VID and pid == OUNCEVAULT_PID and fallback_201d is None:
+            fallback_201d = cand
+        if intf is None:
+            continue
+        if vid == OUNCEVAULT_VID and pid == OUNCEVAULT_PID:
+            score = 300
+        elif vid == OUNCEVAULT_VID and pid in KNOWN_MTP_PIDS:
+            score = 200
+        elif vid == OUNCEVAULT_VID:
+            score = 150
+        else:
+            score = 50
+        product = _usb_string(cand, "product").lower()
+        if "ouncevault" in product or "switch" in product:
+            score += 20
+        ranked.append((score, cand))
+    if ranked:
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return ranked[0][1]
+    return fallback_201d
+
+
+def is_dbi_storage_desc(desc: str, volume_label: str = "") -> bool:
+    """True when a storage description/volume matches DBI's signature virtual storages."""
+    blob = f"{desc or ''} {volume_label or ''}".lower()
+    if "direct nup" in blob or "direct game" in blob or "direct install" in blob:
+        return False
+    return (
+        "external sd card" in blob
+        or "microsd install" in blob
+        or "nand install" in blob
+        or "installed games" in blob
+        or "7: saves" in blob
+        or "saves" == blob.strip()
+    )
+
+
+def _has_ouncevault_storage_markers(storages) -> bool:
+    for st in storages or []:
+        if isinstance(st, dict):
+            desc = str(st.get("description") or "")
+            vol = str(st.get("volume_label") or "")
+        else:
+            desc = str(getattr(st, "description", "") or "")
+            vol = str(getattr(st, "volume_label", "") or "")
+        blob = f"{desc} {vol}".lower()
+        if (
+            "project spider" in blob
+            or "direct game install" in blob
+            or "direct nup" in blob
+            or "direct install" in blob
+            or "root user nand" in blob
+        ):
+            return True
+    return False
+
+
+def _has_dbi_storage_markers(storages) -> bool:
+    for st in storages or []:
+        if isinstance(st, dict):
+            desc = str(st.get("description") or "")
+            vol = str(st.get("volume_label") or "")
+        else:
+            desc = str(getattr(st, "description", "") or "")
+            vol = str(getattr(st, "volume_label", "") or "")
+        if is_dbi_storage_desc(desc, vol):
+            return True
+    return False
+
+
+def classify_ouncevault_console(device_info=None, storages=None, usb_product: str = "") -> dict:
+    """Return device_kind, device_label, is_dbi, is_ouncevault for Switch 2 / Switch 1 / DBI / generic MTP.
+
+    Detects DBI from GetDeviceInfo (model/manufacturer/version) OR DBI's signature virtual storages
+    ("1: External SD Card", "4: NAND Install", "5: MicroSD Install", "6: Installed games", "7: Saves").
+    Switch 1 OunceVault NX does not expose "1: Project Spider (NAND)" (user:/ is not mounted).
+    Switch 2 does. An explicit "OunceVault NX" model or USB product string wins for OunceVault NX.
+    """
+    model = ""
+    manufacturer = ""
+    version = ""
+    serial = ""
+    ops = ()
+    if device_info is not None:
+        if isinstance(device_info, dict):
+            model = str(device_info.get("model") or "")
+            manufacturer = str(device_info.get("manufacturer") or "")
+            version = str(device_info.get("version") or device_info.get("device_version") or "")
+            serial = str(device_info.get("serial") or "")
+            ops = device_info.get("operations") or device_info.get("operations_supported") or ()
+        else:
+            model = str(getattr(device_info, "model", "") or "")
+            manufacturer = str(getattr(device_info, "manufacturer", "") or "")
+            version = str(getattr(device_info, "version", "") or getattr(device_info, "device_version", "") or "")
+            serial = str(getattr(device_info, "serial", "") or "")
+            ops = getattr(device_info, "operations", None) or getattr(device_info, "operations_supported", None) or ()
+
+    blob = " ".join([model, manufacturer, version, serial, usb_product or ""]).lower()
+    descs = []
+    for st in storages or []:
+        if isinstance(st, dict):
+            descs.append(str(st.get("description") or ""))
+            descs.append(str(st.get("volume_label") or ""))
+        else:
+            descs.append(str(getattr(st, "description", "") or ""))
+            descs.append(str(getattr(st, "volume_label", "") or ""))
+    desc_blob = " ".join(descs).lower()
+
+    is_dbi_id = bool(re.search(r"(?:^|[^a-z0-9])dbi(?:[^a-z0-9]|$)", blob))
+    is_dbi_storages = _has_dbi_storage_markers(storages)
+    is_ov_id = ("ouncevault" in blob) or (OP_OV_GET_OBJECT_SHA256 in ops)
+    is_ov_storages = _has_ouncevault_storage_markers(storages)
+
+    if is_dbi_id or (is_dbi_storages and not is_ov_id):
+        return {
+            "device_kind": "dbi",
+            "device_label": "Switch 1 (DBI MTP)",
+            "is_dbi": True,
+            "is_ouncevault": False,
+        }
+    if "ouncevault nx" in blob or "switch 1" in blob:
+        return {
+            "device_kind": "switch1",
+            "device_label": "Switch 1 (OunceVault NX)",
+            "is_dbi": False,
+            "is_ouncevault": True,
+        }
+    if "project spider" in desc_blob:
+        return {
+            "device_kind": "switch2",
+            "device_label": "Switch 2 (OunceVault)",
+            "is_dbi": False,
+            "is_ouncevault": True,
+        }
+    if storages:
+        if is_ov_id or is_ov_storages:
+            kind = "switch1" if ("sd card" in desc_blob and "project spider" not in desc_blob) else "switch2"
+            label = "Switch 1 (OunceVault NX)" if kind == "switch1" else "Switch 2 (OunceVault)"
+            return {
+                "device_kind": kind,
+                "device_label": label,
+                "is_dbi": False,
+                "is_ouncevault": True,
+            }
+        return {
+            "device_kind": "generic",
+            "device_label": "Switch (Generic MTP)",
+            "is_dbi": False,
+            "is_ouncevault": False,
+        }
+    if device_info is not None and not is_ov_id:
+        # DeviceInfo present without OunceVault markers and without storages yet:
+        # preserve Switch 2 default label if generic Nintendo Switch, or generic MTP otherwise.
+        if "nintendo" in blob or "switch" in blob:
+            return {
+                "device_kind": "switch2",
+                "device_label": "Switch 2 (OunceVault)",
+                "is_dbi": False,
+                "is_ouncevault": False,
+            }
+        return {
+            "device_kind": "generic",
+            "device_label": "Switch (Generic MTP)",
+            "is_dbi": False,
+            "is_ouncevault": False,
+        }
+    return {
+        "device_kind": "switch2",
+        "device_label": "Switch 2 (OunceVault)",
+        "is_dbi": False,
+        "is_ouncevault": True,
+    }
+
+
 def open_ouncevault_transport(auto_kill_ptp: bool = True) -> PyUsbBulkTransport:
     """Locate OunceVault USB device and claim its MTP Bulk interface."""
     try:
@@ -855,24 +1395,15 @@ def open_ouncevault_transport(auto_kill_ptp: bool = True) -> PyUsbBulkTransport:
         )
 
     def _find_device():
-        # Primary: exact OunceVault / libhaze VID:PID (0x057E:0x201D)
-        dev = usb.core.find(idVendor=OUNCEVAULT_VID, idProduct=OUNCEVAULT_PID, backend=backend)
-        if dev is not None:
-            return dev
-        # Fallback: scan for any USB device exposing Class 6 / SubClass 1 / Protocol 1 or "MTP"
-        for cand in usb.core.find(find_all=True, backend=backend) or []:
-            try:
-                intf, ep_in, ep_out = _find_mtp_interface(cand)
-                if intf is not None:
-                    return cand
-            except Exception:
-                continue
-        return None
+        return select_ouncevault_usb_device(
+            list(usb.core.find(find_all=True, backend=backend) or []),
+            _find_mtp_interface,
+        )
 
     dev = _find_device()
     if dev is None:
         raise MtpDeviceNotFound(
-            "Switch 2 (OunceVault MTP) не найден. Откройте вкладку USB (OpenMTP) в OunceVault и подключите кабель USB-C."
+            "Switch (OunceVault MTP) не найден. Откройте вкладку USB (MTP) в OunceVault на Switch 2 или в OunceVault NX на Switch 1 и подключите кабель USB-C."
         )
 
     last_err = None
@@ -935,6 +1466,7 @@ class MtpClient:
         self.session_open = False
         self._lock = threading.RLock()
         self.device_info: Optional[DeviceInfo] = None
+        self._last_storages: List[StorageInfo] = []
 
     @property
     def connected(self) -> bool:
@@ -979,6 +1511,7 @@ class MtpClient:
                     pass
                 self.transport = None
             self.device_info = None
+            self._last_storages = []
 
     # ---- Low-level Bulk framing ----
     def _send_bulk_out(self, payload: bytes, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
@@ -1180,7 +1713,9 @@ class MtpClient:
 
     def get_storages(self) -> List[StorageInfo]:
         with self._lock:
-            return [self.get_storage_info(sid) for sid in self.get_storage_ids()]
+            storages = [self.get_storage_info(sid) for sid in self.get_storage_ids()]
+            self._last_storages = list(storages)
+            return storages
 
     def get_object_handles(
         self, storage_id: int, parent_handle: int = ROOT_PARENT, format_code: int = 0
@@ -1247,8 +1782,7 @@ class MtpClient:
 
     def create_folder(self, storage_id: int, parent_handle: int, name: str) -> int:
         with self._lock:
-            if not name or "/" in name or "\\" in name:
-                raise MtpError("Недопустимое имя папки")
+            name = sanitized_mtp_name(name, is_dir=True)
             obj_info = (
                 struct.pack(
                     "<IHHIHIIIIIIIHII",
@@ -1318,8 +1852,7 @@ class MtpClient:
 
     def rename_object(self, handle: int, new_name: str) -> None:
         with self._lock:
-            if not new_name or "/" in new_name or "\\" in new_name:
-                raise MtpError("Недопустимое имя файла")
+            new_name = sanitized_mtp_name(new_name)
             self._transact_data_out(
                 OP_MTP_SET_OBJECT_PROP_VALUE,
                 (handle, PROP_OBJECT_FILE_NAME),
@@ -1329,6 +1862,12 @@ class MtpClient:
     def _send_object_prop_list(
         self, storage_id: int, parent_handle: int, filename: str, total_size: int
     ) -> int:
+        base = filename[:-len(MTP_PARTIAL_SUFFIX)] if filename and filename.endswith(MTP_PARTIAL_SUFFIX) else ""
+        if base and base == sanitize_mtp_filename(base):
+            # Internal resumable upload: preserve the complete final filename (<= 200 bytes).
+            pass
+        else:
+            filename = sanitized_mtp_name(filename)
         size_msb = (total_size >> 32) & 0xFFFFFFFF
         size_lsb = total_size & 0xFFFFFFFF
         # 2 properties: ObjectFileName (String) + ObjectSize (U64)
@@ -1350,6 +1889,7 @@ class MtpClient:
     def _send_object_info_file(
         self, storage_id: int, parent_handle: int, filename: str, total_size: int
     ) -> int:
+        filename = sanitized_mtp_name(filename)
         size32 = SIZE_32BIT_SENTINEL if total_size >= SIZE_32BIT_SENTINEL else total_size
         obj_info = (
             struct.pack(
@@ -1385,7 +1925,7 @@ class MtpClient:
         total_size: int,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
-        use_prop_list: bool = True,
+        use_prop_list: Optional[bool] = None,
     ) -> int:
         """
         Stream any file (including >4 GiB / 25+ GiB) directly over USB Bulk OUT.
@@ -1402,9 +1942,10 @@ class MtpClient:
              to both 512 and 1024). Only the final chunk may be shorter.
           5. If (12 + total_size) % wMaxPacketSize == 0, sends a trailing 0-byte ZLP.
         """
+        filename = sanitized_mtp_name(filename)
         with self._lock:
             assert self.transport is not None
-            if use_prop_list:
+            if self._should_use_prop_list(total_size, use_prop_list):
                 handle = self._send_object_prop_list(storage_id, parent_handle, filename, total_size)
             else:
                 handle = self._send_object_info_file(storage_id, parent_handle, filename, total_size)
@@ -1477,6 +2018,81 @@ class MtpClient:
             self._read_response(trans_id, timeout_ms=SEND_OBJECT_RESPONSE_TIMEOUT_MS)
             return handle
 
+    def classify_device(self, storages: Optional[List[StorageInfo]] = None) -> dict:
+        prod = str(getattr(self.transport, "usb_product", "") or "") if self.transport else ""
+        sts = self._last_storages if storages is None else storages
+        return classify_ouncevault_console(self.device_info, sts, prod)
+
+    def is_dbi_device(self) -> bool:
+        return bool(self.classify_device().get("is_dbi"))
+
+    def is_ouncevault_device(self) -> bool:
+        if self.is_dbi_device():
+            return False
+        model = str(getattr(self.device_info, "model", "") or "").lower() if self.device_info else ""
+        mfr = str(getattr(self.device_info, "manufacturer", "") or "").lower() if self.device_info else ""
+        prod = str(getattr(self.transport, "usb_product", "") or "").lower() if self.transport else ""
+        if ("ouncevault" in model) or ("ouncevault" in mfr) or ("ouncevault" in prod):
+            return True
+        if self.supports_op(OP_OV_GET_OBJECT_SHA256):
+            return True
+        if _has_ouncevault_storage_markers(self._last_storages):
+            return True
+        return False
+
+    def _is_non_ouncevault_responder(self) -> bool:
+        if self.is_dbi_device():
+            return True
+        if self.device_info is None and not self._last_storages:
+            return False
+        return not self.is_ouncevault_device()
+
+    def _should_use_prop_list(self, total_size: int, use_prop_list: Optional[bool] = None) -> bool:
+        if use_prop_list is False:
+            return False
+        if self._is_non_ouncevault_responder():
+            # On DBI and other non-OunceVault MTP responders: always use plain SendObjectInfo (0x100C)
+            # + SendObject (0x100D). Only use SendObjectPropList (0x9808) if >= 4 GiB AND 0x9808 is
+            # explicitly advertised in operations_supported.
+            return bool(total_size >= SIZE_32BIT_SENTINEL and self.supports_op(OP_MTP_SEND_OBJECT_PROP_LIST))
+        return True if use_prop_list is None else bool(use_prop_list)
+
+    def send_folder_turbo(
+        self,
+        storage_id: int,
+        parent_handle: int,
+        local_dir: str,
+        *,
+        root_folder_name: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        plan: Optional[TurboFolderPlan] = None,
+        stream_chunk_size: int = 1024 * 1024,
+    ) -> Dict[str, Any]:
+        """Stream an entire folder as a single uncompressed OVPK1 MTP object."""
+        if plan is None:
+            plan = plan_turbo_folder(local_dir, root_folder_name=root_folder_name)
+        stream = _ChunkIteratorStream(iter_turbo_folder_stream(plan, chunk_size=stream_chunk_size))
+        handle = self.send_stream(
+            storage_id=storage_id,
+            parent_handle=parent_handle,
+            filename=TURBO_FOLDER_FILENAME,
+            stream=stream,  # type: ignore[arg-type]
+            total_size=plan.total_stream_bytes,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            use_prop_list=True,
+        )
+        return {
+            "mode": "turbo",
+            "handle": handle,
+            "root_name": plan.root_name,
+            "total_files": plan.total_files,
+            "total_dirs": plan.total_dirs,
+            "total_payload_bytes": plan.total_payload_bytes,
+            "total_stream_bytes": plan.total_stream_bytes,
+        }
+
     def send_file(
         self,
         storage_id: int,
@@ -1485,12 +2101,12 @@ class MtpClient:
         remote_name: Optional[str] = None,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
-        use_prop_list: bool = True,
+        use_prop_list: Optional[bool] = None,
     ) -> int:
         if not os.path.isfile(local_path):
             raise MtpError(f"Файл не найден: {local_path}")
         total_size = os.path.getsize(local_path)
-        name = remote_name or os.path.basename(local_path)
+        name = sanitized_mtp_name(remote_name or os.path.basename(local_path))
         with open(local_path, "rb") as f:
             return self.send_stream(
                 storage_id=storage_id,
@@ -1510,6 +2126,8 @@ class MtpClient:
         return bool(ops and opcode in ops)
 
     def supports_resumable(self) -> bool:
+        if self._is_non_ouncevault_responder():
+            return False
         return self.supports_op(OP_SEND_PARTIAL_OBJECT) and self.supports_op(OP_GET_PARTIAL_OBJECT_64)
 
     def supports_sha256(self) -> bool:
@@ -1744,10 +2362,10 @@ class MtpClient:
         resumes from the exact byte offset. At EOF, verifies full-file SHA-256 on Switch 2
         before atomically renaming <name>.ovpart -> <name>.
         """
-        name = remote_name or os.path.basename(local_path)
+        name = sanitized_mtp_name(remote_name or os.path.basename(local_path))
         total_size = os.path.getsize(local_path)
 
-        if not self.supports_op(OP_SEND_PARTIAL_OBJECT):
+        if self._is_non_ouncevault_responder() or not self.supports_op(OP_SEND_PARTIAL_OBJECT):
             handle = self.send_file(
                 storage_id=storage_id,
                 parent_handle=parent_handle,
@@ -1765,7 +2383,7 @@ class MtpClient:
                 "verified": False,
             }
 
-        part_name = name + ".ovpart"
+        part_name = name + MTP_PARTIAL_SUFFIX
         entries = self.list_dir(storage_id, parent_handle)
         existing_part = next((e for e in entries if (not e.is_folder) and e.name == part_name), None)
         existing_final = next((e for e in entries if (not e.is_folder) and e.name == name), None)
@@ -1879,6 +2497,8 @@ class MtpClient:
 
     def probe_paused_direct_stream(self, storage_id: int) -> Optional[Dict[str, Any]]:
         """Inspect a Direct NUP storage (3 or 4) for a paused stream (.ov_resume.json)."""
+        if self._is_non_ouncevault_responder():
+            return None
         try:
             entries = self.list_dir(storage_id, ROOT_PARENT)
         except Exception:
@@ -1920,6 +2540,8 @@ class MtpClient:
           - (True, dict):  Switch 2 returned final preload ranges, packed into OVNUPTR1.
         Raises MtpError if Switch 2 explicitly rejects the file (e.g. corrupted/truncated or TOC > 64 MiB).
         """
+        if self._is_non_ouncevault_responder():
+            return False, None
         try:
             file_size = os.path.getsize(local_path)
         except OSError:
@@ -2077,8 +2699,31 @@ class MtpClient:
         HomePrebuild stream instead of losing gigabytes of progress. On reconnect, verifies the
         prefix SHA-256 from .ov_resume.json and continues from the exact byte offset.
         """
-        name = remote_name or os.path.basename(local_path)
+        name = sanitized_mtp_name(remote_name or os.path.basename(local_path))
         total_size = os.path.getsize(local_path)
+
+        if self._is_non_ouncevault_responder():
+            if name.lower().endswith(".nup"):
+                raise MtpError(
+                    "DBI (Switch 1) не поддерживает файлы .nup (Switch 2). Используйте .nsp, .nsz, .xci или .xcz."
+                )
+            handle = self.send_file(
+                storage_id=storage_id,
+                parent_handle=ROOT_PARENT,
+                local_path=local_path,
+                remote_name=name,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            return {
+                "handle": handle,
+                "name": name,
+                "size": total_size,
+                "resumed_from": 0,
+                "sha256": "",
+                "verified": False,
+                "trailer_preseeded": False,
+            }
 
         if not self.supports_op(OP_SEND_PARTIAL_OBJECT):
             trailer_info = self.preseed_nup_trailer(storage_id, local_path, cancel_event=cancel_event)
